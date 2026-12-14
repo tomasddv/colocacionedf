@@ -1,0 +1,106 @@
+from pathlib import Path
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, VerificationError
+from core import OPS, validate_asset, asset_code
+from datetime import datetime, timezone
+
+ph=PasswordHasher()
+DUMMY=ph.hash('invalid-login-placeholder')
+
+def connect(dsn):
+    c=psycopg.connect(dsn,row_factory=dict_row,connect_timeout=12)
+    c.execute('SET LOCAL search_path TO edf, public')
+    return c
+
+def init(dsn, admin, password):
+    with connect(dsn) as c:
+        c.execute("SELECT pg_advisory_xact_lock(82334901)")
+        c.execute(Path(__file__).with_name('schema.sql').read_text())
+        if not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
+            if len(password)<12 or password=='REEMPLAZAR_CON_CONTRASENA_SEGURA' or not admin.strip(): raise ValueError('Configurar usuario administrador y contraseña inicial de al menos 12 caracteres.')
+            c.execute("INSERT INTO users(username,password_hash,role) VALUES(%s,%s,'admin')",(admin.strip().lower(),ph.hash(password)))
+
+def login(dsn, username, password):
+    with connect(dsn) as c:
+        u=c.execute('SELECT * FROM users WHERE username=%s FOR UPDATE',(username.strip().lower(),)).fetchone()
+        if u and u['locked_until'] and u['locked_until']>datetime.now(timezone.utc): return None
+        try: ok=ph.verify(u['password_hash'] if u else DUMMY,password)
+        except (VerifyMismatchError,VerificationError): ok=False
+        if not u or not u['active']: return None
+        if not ok:
+            c.execute("UPDATE users SET failures=failures+1, locked_until=CASE WHEN failures>=4 THEN now()+interval '5 minutes' ELSE NULL END WHERE id=%s",(u['id'],)); return None
+        c.execute('UPDATE users SET failures=0,locked_until=NULL WHERE id=%s',(u['id'],)); return {k:u[k] for k in ('id','username','role','version')}
+
+def auth(c,user,admin=False,lock=False):
+    u=c.execute('SELECT id,username,role,active,version FROM users WHERE id=%s'+(' FOR UPDATE' if lock else ''),(user['id'],)).fetchone()
+    if not u or not u['active'] or u['version']!=user['version'] or (admin and u['role']!='admin'): raise PermissionError('Sesión no autorizada. Volvé a iniciar sesión.')
+    return u
+
+def audit(c,u,event,payload=None): c.execute('INSERT INTO audit(user_id,event,payload) VALUES(%s,%s,%s)',(u['id'],event,Jsonb(payload or {})))
+
+def lookup(c,value):
+    v=asset_code(value)
+    if v.startswith('EDF:'): v=v[4:]
+    exact=c.execute('SELECT * FROM assets WHERE asset_id=%s',(v,)).fetchone()
+    if exact: return exact
+    found=c.execute('SELECT * FROM assets WHERE serial=%s AND available LIMIT 2',(v,)).fetchall()
+    if len(found)>1: raise ValueError('Número de serie no único. Escaneá el QR de activo.')
+    return found[0] if found else None
+
+def client(c,code,required=False):
+    if not code and not required: return ''
+    r=c.execute('SELECT * FROM clients WHERE code=%s AND available',(code,)).fetchone()
+    if not r or r['conflict'] or not r['fantasy']:
+        if required: raise ValueError('Cliente inexistente o con datos inconsistentes.')
+        return f'{code} — Sin nombre validado'
+    return f"{code} — {r['fantasy']}"
+
+def snapshot(c,a,op,entered,reason):
+    if err:=validate_asset(a): raise ValueError(err)
+    return {**{k:a[k] for k in ('asset_id','sku','serial','description','state','client_code')},'current_label':client(c,a['client_code']),'entered_label':client(c,entered,True) if op=='Contracomodato' else '', 'operation':op,'reason':reason if op=='Baja' else ''}
+
+def add(dsn,user,asset,op,entered,reason):
+    if op not in OPS: raise ValueError('Movimiento inválido.')
+    with connect(dsn) as c:
+        u=auth(c,user,admin=op=='Baja',lock=True)
+        a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR SHARE',(asset,)).fetchone()
+        if op=='Baja' and not reason.strip(): raise ValueError('Ingresá un motivo.')
+        if c.execute('SELECT 1 FROM request_items WHERE asset_id=%s AND pending',(asset,)).fetchone(): raise ValueError('El equipo tiene una solicitud pendiente.')
+        s=snapshot(c,a,op,entered,reason)
+        cur=c.execute('INSERT INTO carts(user_id,asset_id,operation,entered_code,reason,snapshot) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(u['id'],asset,op,entered if op=='Contracomodato' else '',reason if op=='Baja' else '',Jsonb(s)))
+        if not cur.rowcount: raise ValueError('Este activo ya está en tu carrito.')
+
+def confirm(dsn,user):
+    with connect(dsn) as c:
+        u=auth(c,user,lock=True)
+        rows=c.execute('SELECT * FROM carts WHERE user_id=%s ORDER BY asset_id FOR UPDATE',(u['id'],)).fetchall()
+        if not rows: raise ValueError('Carrito vacío.')
+        for r in rows:
+            if r['operation']=='Baja' and u['role']!='admin': raise PermissionError('Baja reservada al administrador.')
+            a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR UPDATE',(r['asset_id'],)).fetchone()
+            s=snapshot(c,a,r['operation'],r['entered_code'],r['reason'])
+            if s!=r['snapshot']: raise ValueError(f"Cambió la información de {r['asset_id']}. Quitalo y volvé a escanearlo.")
+            if c.execute('SELECT 1 FROM request_items WHERE asset_id=%s AND pending',(r['asset_id'],)).fetchone(): raise ValueError(f"{r['asset_id']} ya tiene solicitud pendiente.")
+        h=c.execute('INSERT INTO requests(user_id,username) VALUES(%s,%s) RETURNING *',(u['id'],u['username'])).fetchone()
+        for r in rows: c.execute('INSERT INTO request_items(request_id,asset_id,operation,snapshot) VALUES(%s,%s,%s,%s)',(h['id'],r['asset_id'],r['operation'],Jsonb(r['snapshot'])))
+        c.execute('DELETE FROM carts WHERE user_id=%s',(u['id'],)); audit(c,u,'solicitud_creada',{'id':h['id'],'cantidad':len(rows)})
+        return h['id']
+
+def load_request(dsn,user,rid):
+    with connect(dsn) as c:
+        u=auth(c,user); h=c.execute('SELECT * FROM requests WHERE id=%s AND (user_id=%s OR %s)',(rid,u['id'],u['role']=='admin')).fetchone()
+        if not h: raise PermissionError('Solicitud no disponible.')
+        rows=c.execute('SELECT snapshot FROM request_items WHERE request_id=%s ORDER BY asset_id',(rid,)).fetchall(); return h,[r['snapshot'] for r in rows]
+
+def sync(dsn,user,clients,assets,stats):
+    with connect(dsn) as c:
+        u=auth(c,user,admin=True); c.execute('SELECT pg_advisory_xact_lock(82334902)')
+        old={r['asset_id']:r['state'] for r in c.execute('SELECT asset_id,state FROM assets WHERE available').fetchall()}
+        c.execute('UPDATE clients SET available=false'); c.execute('UPDATE assets SET available=false')
+        with c.cursor() as cur:
+            cur.executemany('INSERT INTO clients(code,fantasy,conflict) VALUES(%s,%s,%s) ON CONFLICT(code) DO UPDATE SET fantasy=excluded.fantasy,conflict=excluded.conflict,available=true',clients)
+            cur.executemany('INSERT INTO assets(asset_id,sku,serial,description,client_code,state,conflict,variants) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(asset_id) DO UPDATE SET sku=excluded.sku,serial=excluded.serial,description=excluded.description,client_code=excluded.client_code,state=excluded.state,conflict=excluded.conflict,variants=excluded.variants,available=true',[(*a[:7],Jsonb(a[7])) for a in assets])
+        result={**stats,'nuevos':sum(a[0] not in old for a in assets),'cambio_estado':sum(a[0] in old and old[a[0]]!=a[5] for a in assets),'ausentes':len(set(old)-{a[0] for a in assets})}; audit(c,u,'sincronizacion',result); return result
