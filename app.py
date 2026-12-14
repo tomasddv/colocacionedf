@@ -4,7 +4,7 @@ from pathlib import Path
 import streamlit.components.v1 as components
 import streamlit as st
 import psycopg
-from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf
+from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf, filter_qr_rows
 import db
 from argon2 import PasswordHasher
 
@@ -248,25 +248,41 @@ try:
         state=st.selectbox('Estado para descargar QR',filters,index=0,key='qr_state')
         query=st.text_input('Buscar activo, serie o SKU (opcional)',max_chars=100,key='qr_query').strip()
         with db.connect(dsn) as c:
-            db.auth(c,user,admin=True); ar=c.execute("SELECT asset_id,sku,serial,description,state,conflict,variants FROM assets WHERE available AND (%s='Todos' OR (%s='Inconsistencias' AND conflict) OR state=%s) AND (asset_id ILIKE %s OR serial ILIKE %s OR sku ILIKE %s) ORDER BY asset_id",(state,state,state,*(['%'+query+'%']*3))).fetchall()
+            db.auth(c,user,admin=True); candidates=c.execute("""SELECT a.asset_id,a.sku,a.serial,a.description,a.state,a.conflict,a.variants,
+                COALESCE(NULLIF(a.material,''),'SIN CLASIFICAR') AS material,
+                COALESCE(NULLIF(c.locality,''),'SIN LOCALIDAD') AS locality
+                FROM assets a LEFT JOIN clients c ON c.code=a.client_code AND c.available
+                WHERE a.available AND (%s='Todos' OR (%s='Inconsistencias' AND a.conflict) OR a.state=%s)
+                AND (a.asset_id ILIKE %s OR a.serial ILIKE %s OR a.sku ILIKE %s)
+                ORDER BY a.asset_id""",(state,state,state,*(['%'+query+'%']*3))).fetchall()
+        materials=[None]+sorted({a['material'] for a in candidates})
+        material=st.selectbox('Tipo de activo',materials,format_func=lambda x:'Todos' if x is None else x,key='qr_material')
+        locations=[None]+sorted({a['locality'] for a in candidates if material is None or a['material']==material})
+        locality=st.selectbox('Localidad del cliente asignado',locations,format_func=lambda x:'Todas' if x is None else x,key='qr_locality')
+        ar=filter_qr_rows(candidates,material,locality)
+        grouped=st.checkbox('Separar páginas por tipo de activo y localidad',value=True,key='qr_grouped')
+        st.caption('Sin localidad: no hay cliente asignado o no hay localidad disponible en la cartera. No indica la ubicación física del depósito.')
+        if candidates and all(a['material']=='SIN CLASIFICAR' and a['locality']=='SIN LOCALIDAD' for a in candidates):
+            st.info('Si acabás de instalar esta versión, actualizá ambos maestros desde Actualizar bases para cargar los nuevos campos.')
         st.caption(f'{len(ar)} equipos encontrados · {state}')
         if state=='DE BAJA': st.info('Podés imprimir sus QR. Al escanearlos, seguirán bloqueados para solicitudes.')
         st.caption('Los activos con estados contradictorios se consultan en Inconsistencias.')
         # Vincular el PDF al filtro y a los datos vigentes. Nunca reutilizar un PDF de otro filtro.
-        signature=(state,query,tuple((a['asset_id'],a['sku'],a['serial'],a['description'],a['state'],a['conflict']) for a in ar))
+        signature=(state,query,material,locality,grouped,tuple((a['asset_id'],a['sku'],a['serial'],a['description'],a['state'],a['conflict'],a['material'],a['locality']) for a in ar))
         if st.session_state.get('label_signature')!=signature:
             st.session_state.pop('label_pdf',None)
             st.session_state.pop('label_signature',None)
         suffix={'EN STOCK':'STOCK','DE BAJA':'BAJAS','INSTALADO':'INSTALADOS','Todos':'TODOS','Inconsistencias':'INCONSISTENCIAS'}[state]
+        suffix += '_' + '_'.join(''.join(ch if ch.isalnum() else '_' for ch in v)[:65] for v in (material or 'TODOS',locality or 'TODAS'))
         if ar and st.button(f'Preparar QR · {len(ar)} equipos',type='primary',use_container_width=True,key='prepare_qr'):
             with st.spinner('Preparando etiquetas QR…'):
-                st.session_state.label_pdf=labels_pdf(ar)
+                st.session_state.label_pdf=labels_pdf(ar,grouped=grouped)
                 st.session_state.label_signature=signature
         if ar and st.session_state.get('label_signature')==signature and st.session_state.get('label_pdf'):
             st.download_button(f'Descargar QR · {len(ar)} equipos (PDF)',st.session_state.label_pdf,file_name=f'QR_EDF_{suffix}.pdf',mime='application/pdf',type='primary',use_container_width=True,key='download_filtered_qr')
         if not ar: st.info('No hay equipos para este filtro.')
         with st.expander('Ver equipos y descargar QR individual'):
-            st.dataframe([{k:v for k,v in a.items() if k!='variants'} for a in ar],use_container_width=True,hide_index=True)
+            st.dataframe([{'Activo':a['asset_id'],'SKU':a['sku'],'Serie':a['serial'],'Descripción':a['description'],'Estado':a['state'],'Tipo':a['material'],'Localidad':a['locality'],'Conflicto':a['conflict']} for a in ar],use_container_width=True,hide_index=True)
             selected=st.selectbox('Detalle de activo',[None]+ar,format_func=lambda a:'Seleccionar' if a is None else a['asset_id'],key='qr_detail')
             if selected and selected['conflict']: st.warning('Registros originales en conflicto'); st.json(selected['variants'])
             if selected: st.download_button('Etiqueta QR individual',labels_pdf([selected]),file_name='QR_EDF_individual.pdf',mime='application/pdf',use_container_width=True)

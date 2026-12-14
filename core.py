@@ -22,23 +22,34 @@ def code(v):
 def asset_code(v):
     return clean(v).upper()
 
+def unique_metadata(values, conflict_label):
+    return next(iter(values)) if len(values)==1 else conflict_label if values else ''
+
+def filter_qr_rows(rows, material=None, locality=None):
+    return [r for r in rows if (material is None or r['material']==material) and (locality is None or r['locality']==locality)]
+
 def parse_masters(client_file, asset_file):
     c = pd.read_excel(client_file, dtype=str, keep_default_na=False)
     a = pd.read_excel(asset_file, dtype=str, keep_default_na=False)
     c.columns = c.columns.str.strip(); a.columns = a.columns.str.strip()
-    req_c = {'Cliente','Nombre de fantasia'}
-    req_a = {'Articulo','Numero de Serie','Numero de Activo','Descripcion Articulo','Cliente','Estado'}
+    req_c = {'Cliente','Nombre de fantasia','Descripcion localidad'}
+    req_a = {'Articulo','Numero de Serie','Numero de Activo','Descripcion Articulo','Cliente','Estado','Tipo de Material'}
     if not req_c.issubset(c.columns) or not req_a.issubset(a.columns):
         raise ValueError(f'Columnas faltantes: clientes {sorted(req_c-set(c.columns))}; activos {sorted(req_a-set(a.columns))}')
-    clients = defaultdict(set)
+    clients = defaultdict(set); localities = defaultdict(set)
     for r in c.to_dict('records'):
         k = code(r['Cliente']); n = clean(r['Nombre de fantasia'])
-        if k: clients[k].add(n)
-    client_rows = [(k, next(iter(v)) if len(v)==1 else '', len(v)!=1 or not any(v)) for k,v in sorted(clients.items())]
-    assets = defaultdict(set); skipped = 0
+        if k:
+            clients[k].add(n)
+            loc=clean(r['Descripcion localidad']).upper()
+            if loc: localities[k].add(loc)
+    client_rows = [(k, next(iter(v)) if len(v)==1 else '', len(v)!=1 or not any(v), unique_metadata(localities[k], 'LOCALIDAD INCONSISTENTE')) for k,v in sorted(clients.items())]
+    assets = defaultdict(set); materials = defaultdict(set); skipped = 0
     for r in a.to_dict('records'):
         k = asset_code(r['Numero de Activo'])
         if not k: skipped += 1; continue
+        material=clean(r['Tipo de Material']).upper()
+        if material: materials[k].add(material)
         assets[k].add((clean(r['Articulo']), clean(r['Numero de Serie']), clean(r['Descripcion Articulo']), code(r['Cliente']), clean(r['Estado']).upper()))
     asset_rows=[]
     for k, variants in sorted(assets.items()):
@@ -48,7 +59,7 @@ def parse_masters(client_file, asset_file):
         if len(records)>1:
             # No seleccionar arbitrariamente un estado o cliente en conflicto.
             sku,serial,desc,client,state = [next(iter(v)) if len(v)==1 else '' for v in (set(x[i] for x in records) for i in range(5))]
-        asset_rows.append((k,sku,serial,desc,client,state,conflict,[list(v) for v in records]))
+        asset_rows.append((k,sku,serial,desc,client,state,conflict,[list(v) for v in records],unique_metadata(materials[k], 'TIPO INCONSISTENTE')))
     if not client_rows or not asset_rows: raise ValueError('Los archivos no pueden estar vacíos.')
     return client_rows, asset_rows, {'filas_clientes':len(c),'filas_activos':len(a),'clientes':len(client_rows),'activos':len(asset_rows),'conflictos_clientes':sum(x[2] for x in client_rows),'conflictos_activos':sum(x[6] for x in asset_rows),'sin_activo':skipped}
 
@@ -96,18 +107,30 @@ def request_pdf(header, rows):
         canvas.setFont('Helvetica',8); canvas.setFillColor(navy); canvas.drawRightString(810,19,f'Página {doc.page}')
     doc.build(story,onFirstPage=footer,onLaterPages=footer); return b.getvalue()
 
-def labels_pdf(rows):
+def labels_pdf(rows, grouped=False):
     import qrcode
     from reportlab.pdfgen import canvas
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.utils import ImageReader
     from reportlab.lib.units import mm
     b=BytesIO(); pdf=canvas.Canvas(b,pagesize=A4)
-    for i,r in enumerate(rows):
-        if i and i%18==0: pdf.showPage()
-        j=i%18; x=(8+(j%3)*65)*mm; y=(285-(j//3)*45)*mm
-        pdf.roundRect(x,y-41*mm,62*mm,41*mm,3*mm)
-        img=qrcode.make('EDF:'+r['asset_id']).convert('RGB'); pdf.drawImage(ImageReader(img),x+2*mm,y-30*mm,28*mm,28*mm)
-        pdf.setFont('Helvetica-Bold',10); pdf.drawString(x+30*mm,y-8*mm,'DDV | EDF')
-        pdf.setFont('Helvetica',7); pdf.drawString(x+30*mm,y-15*mm,'SKU: '+r['sku'][:15]); pdf.drawString(x+30*mm,y-21*mm,'SERIE: '+r['serial'][:16]); pdf.setFont('Helvetica-Bold',9); pdf.drawCentredString(x+31*mm,y-36*mm,r['asset_id'])
+    if grouped:
+        from itertools import groupby
+        key=lambda r:(r.get('material') or 'SIN CLASIFICAR',r.get('locality') or 'SIN LOCALIDAD')
+        groups=[(k,list(v)) for k,v in groupby(sorted(rows,key=lambda r:(*key(r),r['asset_id'])),key=key)]
+    else: groups=[(None,rows)]
+    first_page=True
+    for group,items in groups:
+        for i,r in enumerate(items):
+            if i%18==0:
+                if not first_page: pdf.showPage()
+                first_page=False
+                if group:
+                    pdf.setFont('Helvetica-Bold',9)
+                    pdf.drawString(8*mm,290*mm,f'{group[0]} | {group[1]}'[:100])
+            j=i%18; x=(8+(j%3)*65)*mm; y=(285-(j//3)*45)*mm
+            pdf.roundRect(x,y-41*mm,62*mm,41*mm,3*mm)
+            img=qrcode.make('EDF:'+r['asset_id']).convert('RGB'); pdf.drawImage(ImageReader(img),x+2*mm,y-30*mm,28*mm,28*mm)
+            pdf.setFont('Helvetica-Bold',10); pdf.drawString(x+30*mm,y-8*mm,'DDV | EDF')
+            pdf.setFont('Helvetica',7); pdf.drawString(x+30*mm,y-15*mm,'SKU: '+r['sku'][:15]); pdf.drawString(x+30*mm,y-21*mm,'SERIE: '+r['serial'][:16]); pdf.setFont('Helvetica-Bold',9); pdf.drawCentredString(x+31*mm,y-36*mm,r['asset_id'])
     pdf.save(); return b.getvalue()

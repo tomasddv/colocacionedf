@@ -19,6 +19,8 @@ def init(dsn, admin, password):
     with connect(dsn) as c:
         c.execute("SELECT pg_advisory_xact_lock(82334901)")
         c.execute(Path(__file__).with_name('schema.sql').read_text())
+        c.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS locality text NOT NULL DEFAULT ''")
+        c.execute("ALTER TABLE assets ADD COLUMN IF NOT EXISTS material text NOT NULL DEFAULT ''")
         if not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
             if len(password)<12 or password=='REEMPLAZAR_CON_CONTRASENA_SEGURA' or not admin.strip(): raise ValueError('Configurar usuario administrador y contraseña inicial de al menos 12 caracteres.')
             c.execute("INSERT INTO users(username,password_hash,role) VALUES(%s,%s,'admin')",(admin.strip().lower(),ph.hash(password)))
@@ -127,6 +129,6 @@ def sync(dsn,user,clients,assets,stats):
         old={r['asset_id']:r['state'] for r in c.execute('SELECT asset_id,state FROM assets WHERE available').fetchall()}
         c.execute('UPDATE clients SET available=false'); c.execute('UPDATE assets SET available=false')
         with c.cursor() as cur:
-            cur.executemany('INSERT INTO clients(code,fantasy,conflict) VALUES(%s,%s,%s) ON CONFLICT(code) DO UPDATE SET fantasy=excluded.fantasy,conflict=excluded.conflict,available=true',clients)
-            cur.executemany('INSERT INTO assets(asset_id,sku,serial,description,client_code,state,conflict,variants) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(asset_id) DO UPDATE SET sku=excluded.sku,serial=excluded.serial,description=excluded.description,client_code=excluded.client_code,state=excluded.state,conflict=excluded.conflict,variants=excluded.variants,available=true',[(*a[:7],Jsonb(a[7])) for a in assets])
+            cur.executemany('INSERT INTO clients(code,fantasy,conflict,locality) VALUES(%s,%s,%s,%s) ON CONFLICT(code) DO UPDATE SET fantasy=excluded.fantasy,conflict=excluded.conflict,locality=excluded.locality,available=true',clients)
+            cur.executemany('INSERT INTO assets(asset_id,sku,serial,description,client_code,state,conflict,variants,material) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(asset_id) DO UPDATE SET sku=excluded.sku,serial=excluded.serial,description=excluded.description,client_code=excluded.client_code,state=excluded.state,conflict=excluded.conflict,variants=excluded.variants,material=excluded.material,available=true',[(*a[:7],Jsonb(a[7]),a[8]) for a in assets])
         result={**stats,'nuevos':sum(a[0] not in old for a in assets),'cambio_estado':sum(a[0] in old and old[a[0]]!=a[5] for a in assets),'ausentes':len(set(old)-{a[0] for a in assets})}; audit(c,u,'sincronizacion',result); return result
