@@ -1,13 +1,26 @@
 import os
 from io import BytesIO
+from pathlib import Path
+import streamlit.components.v1 as components
 import streamlit as st
 import psycopg
 from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf
 import db
 from argon2 import PasswordHasher
 
+qr_reader=components.declare_component('edf_qr_reader',path=str(Path(__file__).parent / 'qr_scanner'))
+
 st.set_page_config(page_title='DDV · Gestión EDF',page_icon='🧊',layout='centered')
-st.markdown('''<style>.block-container{max-width:850px;padding-top:2rem;padding-bottom:3rem} div[data-testid="stMetric"]{border:1px solid #dce5ed;border-radius:12px;padding:12px;background:#f6f9fc} div[data-testid="stMetric"] *{color:#16416c!important} .stButton button,.stDownloadButton button{min-height:44px} </style>''',unsafe_allow_html=True)
+st.markdown('''<style>
+.block-container{max-width:850px;padding-top:2rem;padding-bottom:3rem}
+.stButton button,.stDownloadButton button{min-height:48px}
+.edf-counts{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px}
+.edf-count{flex:1 1 0;min-width:88px;border:1px solid rgba(127,127,127,.35);border-radius:10px;padding:8px 5px;text-align:center}
+.edf-count span{display:block;font-size:.76rem;overflow-wrap:anywhere;line-height:1.25}
+.edf-count strong{display:block;font-size:1.4rem;line-height:1.5}
+.st-key-cart_top button{font-size:1.15rem;font-weight:700;min-height:52px}
+@media(max-width:640px){.block-container{padding-left:1rem;padding-right:1rem;padding-top:3.5rem}.edf-counts{gap:6px}.edf-count{padding:6px 3px;min-width:80px}}
+</style>''',unsafe_allow_html=True)
 
 def setting(name,default=''):
     return os.getenv(name) or st.secrets.get(name,default)
@@ -23,9 +36,9 @@ try: initialize(dsn)
 except Exception:
     st.error('No se pudo inicializar Neon. Revisá la conexión, los permisos y la contraseña inicial del administrador.'); st.stop()
 
-st.title('🧊 DDV | Gestión EDF')
-st.caption('Distribuidora del Valle · Solicitudes de movimientos')
 if 'user' not in st.session_state:
+    st.title('🧊 DDV | Gestión EDF')
+    st.caption('Distribuidora del Valle · Solicitudes de movimientos')
     with st.form('login'):
         st.subheader('Iniciar sesión')
         name=st.text_input('Usuario',max_chars=80); password=st.text_input('Contraseña',type='password',max_chars=256)
@@ -40,15 +53,24 @@ try:
 except PermissionError:
     st.session_state.clear(); st.rerun()
 admin=user['role']=='admin'
+pages=['Nueva solicitud','Carrito','Historial']+(['Usuarios','Actualizar bases','Equipos y QR'] if admin else [])
+if st.session_state.get('nav_page') not in pages:
+    st.session_state.nav_page='Nueva solicitud'
+
+def navigate(target):
+    if target in pages:
+        st.session_state.nav_page=target
+
 with st.sidebar:
     st.header(user['username']); st.caption('Administrador' if admin else 'Supervisor')
-    page=st.radio('Menú',['Nueva solicitud','Carrito','Historial']+(['Usuarios','Actualizar bases','Equipos y QR'] if admin else []),label_visibility='collapsed')
+    page=st.radio('Menú',pages,key='nav_page',label_visibility='collapsed')
     if st.button('Cerrar sesión',use_container_width=True): st.session_state.clear(); st.rerun()
 
 def counts(rows):
     ops=OPS if admin else OPS[:2]
-    cols=st.columns(len(ops))
-    for col,op in zip(cols,ops): col.metric({'Baja':'Bajas','Comodato':'Comodatos','Contracomodato':'Contracomodatos'}[op],sum(r['operation']==op for r in rows))
+    labels={'Baja':'Bajas','Comodato':'Comodatos','Contracomodato':'Contracomodatos'}
+    tiles=''.join(f'<div class="edf-count"><span>{labels[op]}</span><strong>{sum(r["operation"]==op for r in rows)}</strong></div>' for op in ops)
+    st.markdown(f'<div class="edf-counts">{tiles}</div>',unsafe_allow_html=True)
 
 def cart_rows():
     with db.connect(dsn) as c:
@@ -79,8 +101,11 @@ def drive_file(file_id):
     f.seek(0); return f
 
 try:
+    rows=cart_rows()
+    st.markdown('### 🧊 DDV | Gestión EDF')
+    st.button(f'🛒 Carrito ({len(rows)})',key='cart_top',type='primary',use_container_width=True,on_click=navigate,args=('Carrito',))
     if page=='Nueva solicitud':
-        rows=cart_rows(); counts(rows); st.caption(f'Total en carrito: {len(rows)}')
+        counts(rows)
         if st.session_state.pop('added',False): st.success('Equipo agregado al carrito.')
         op=st.radio('Tipo de movimiento',OPS if admin else OPS[:2],horizontal=True)
         entered=''; reason=''; valid=True
@@ -94,13 +119,14 @@ try:
         if op=='Baja':
             reason=st.text_input('Motivo de baja',max_chars=250); valid=bool(reason.strip())
         gen=st.session_state.get('scan_gen',0)
-        mode=st.radio('Identificar equipo',['Cámara QR','Ingreso manual'],horizontal=True,key=f'mode_{gen}')
+        mode=st.radio('Identificar equipo',['Cámara QR','Ingreso manual'],horizontal=True,key='scan_mode')
         value=''
         if mode=='Cámara QR':
-            photo=st.camera_input('Enfocá el QR y capturá la imagen',key=f'camera_{gen}')
-            if photo:
-                value=decode_qr(photo.getvalue())
-                if not value: st.warning('No se pudo leer el QR. Probá de nuevo o usá el ingreso manual.')
+            result=qr_reader(gen=gen,key='live_qr_reader',default=None)
+            if isinstance(result,dict) and result.get('gen')==gen:
+                value=str(result.get('value',''))[:150].strip()
+            if value and st.button('Escanear otro equipo',use_container_width=True,key='scan_again'):
+                st.session_state.scan_gen=gen+1; st.rerun()
         else: value=st.text_input('Número de activo, serie o contenido QR',key=f'manual_{gen}',max_chars=150)
         if value:
             with db.connect(dsn) as c:
@@ -122,7 +148,8 @@ try:
                     if st.button('Agregar al carrito',type='primary',use_container_width=True,disabled=not valid or bool(validate_asset(a)) or pending or already):
                         db.add(dsn,user,a['asset_id'],op,entered,reason); st.session_state.scan_gen=gen+1; st.session_state.added=True; st.rerun()
     elif page=='Carrito':
-        st.subheader('Mi carrito'); rows=cart_rows(); counts(rows)
+        st.subheader('Mi carrito'); counts(rows)
+        st.button('← Seguir escaneando',key='back_to_scan',use_container_width=True,on_click=navigate,args=('Nueva solicitud',))
         if not rows: st.info('No hay equipos cargados.')
         for op in OPS:
             group=[r for r in rows if r['operation']==op]
@@ -205,19 +232,33 @@ try:
             if st.button('Confirmar sincronización',type='primary'):
                 result=db.sync(dsn,user,cr,ar,stats); st.session_state.pop('sync_preview'); st.success('Bases actualizadas.'); st.json(result)
     elif page=='Equipos y QR' and admin:
-        st.subheader('Maestro de activos y etiquetas')
-        state=st.selectbox('Estado',['Todos','EN STOCK','INSTALADO','DE BAJA','Inconsistencias'])
-        query=st.text_input('Buscar activo, serie o SKU',max_chars=100).strip()
+        st.subheader('Maestro de activos y etiquetas QR')
+        filters=['EN STOCK','DE BAJA','INSTALADO','Todos','Inconsistencias']
+        state=st.selectbox('Estado para descargar QR',filters,index=0,key='qr_state')
+        query=st.text_input('Buscar activo, serie o SKU (opcional)',max_chars=100,key='qr_query').strip()
         with db.connect(dsn) as c:
             db.auth(c,user,admin=True); ar=c.execute("SELECT asset_id,sku,serial,description,state,conflict,variants FROM assets WHERE available AND (%s='Todos' OR (%s='Inconsistencias' AND conflict) OR state=%s) AND (asset_id ILIKE %s OR serial ILIKE %s OR sku ILIKE %s) ORDER BY asset_id",(state,state,state,*(['%'+query+'%']*3))).fetchall()
-        st.caption(f'{len(ar)} equipos encontrados')
-        st.dataframe([{k:v for k,v in a.items() if k!='variants'} for a in ar],use_container_width=True,hide_index=True)
-        selected=st.selectbox('Detalle de activo',[None]+ar,format_func=lambda a:'Seleccionar' if a is None else a['asset_id'])
-        if selected and selected['conflict']: st.warning('Registros originales en conflicto'); st.json(selected['variants'])
-        if selected: st.download_button('Etiqueta QR individual',labels_pdf([selected]),file_name='QR_EDF.pdf',mime='application/pdf')
-        if ar and st.button('Preparar etiquetas de todos los resultados'):
-            st.session_state.label_pdf=labels_pdf(ar)
-        if st.session_state.get('label_pdf'): st.download_button('Descargar etiquetas PDF',st.session_state.label_pdf,file_name='Etiquetas_EDF.pdf',mime='application/pdf')
+        st.caption(f'{len(ar)} equipos encontrados · {state}')
+        if state=='DE BAJA': st.info('Podés imprimir sus QR. Al escanearlos, seguirán bloqueados para solicitudes.')
+        st.caption('Los activos con estados contradictorios se consultan en Inconsistencias.')
+        # Vincular el PDF al filtro y a los datos vigentes. Nunca reutilizar un PDF de otro filtro.
+        signature=(state,query,tuple((a['asset_id'],a['sku'],a['serial'],a['description'],a['state'],a['conflict']) for a in ar))
+        if st.session_state.get('label_signature')!=signature:
+            st.session_state.pop('label_pdf',None)
+            st.session_state.pop('label_signature',None)
+        suffix={'EN STOCK':'STOCK','DE BAJA':'BAJAS','INSTALADO':'INSTALADOS','Todos':'TODOS','Inconsistencias':'INCONSISTENCIAS'}[state]
+        if ar and st.button(f'Preparar QR · {len(ar)} equipos',type='primary',use_container_width=True,key='prepare_qr'):
+            with st.spinner('Preparando etiquetas QR…'):
+                st.session_state.label_pdf=labels_pdf(ar)
+                st.session_state.label_signature=signature
+        if ar and st.session_state.get('label_signature')==signature and st.session_state.get('label_pdf'):
+            st.download_button(f'Descargar QR · {len(ar)} equipos (PDF)',st.session_state.label_pdf,file_name=f'QR_EDF_{suffix}.pdf',mime='application/pdf',type='primary',use_container_width=True,key='download_filtered_qr')
+        if not ar: st.info('No hay equipos para este filtro.')
+        with st.expander('Ver equipos y descargar QR individual'):
+            st.dataframe([{k:v for k,v in a.items() if k!='variants'} for a in ar],use_container_width=True,hide_index=True)
+            selected=st.selectbox('Detalle de activo',[None]+ar,format_func=lambda a:'Seleccionar' if a is None else a['asset_id'],key='qr_detail')
+            if selected and selected['conflict']: st.warning('Registros originales en conflicto'); st.json(selected['variants'])
+            if selected: st.download_button('Etiqueta QR individual',labels_pdf([selected]),file_name='QR_EDF_individual.pdf',mime='application/pdf',use_container_width=True)
 except PermissionError as e: st.error(str(e))
 except ValueError as e: st.warning(str(e))
 except psycopg.Error: st.error('No se pudo completar la operación en Neon. Revisá la conexión o si hay una solicitud concurrente.')
