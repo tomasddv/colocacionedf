@@ -4,7 +4,7 @@ from pathlib import Path
 import streamlit.components.v1 as components
 import streamlit as st
 import psycopg
-from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf, filter_qr_rows, STOCK_TRELEW_FILE, STOCK_MADRYN_FILE, parse_stock_depots
+from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf
 import db
 from argon2 import PasswordHasher
 
@@ -108,25 +108,14 @@ try:
         counts(rows)
         if st.session_state.pop('added',False): st.success('Equipo agregado al carrito.')
         op=st.radio('Tipo de movimiento',OPS if admin else OPS[:2],horizontal=True)
-        entered=''; reason=''; manual_fantasy=''; valid=True; entered_label=''
-        if op in ('Comodato','Contracomodato'):
-            entered=code(st.text_input('Código de cliente',max_chars=30,key=f'client_code_{op}',placeholder='Ej.: 5549'))
+        entered=''; reason=''; valid=True
+        if op=='Contracomodato':
+            entered=code(st.text_input('Código de cliente',max_chars=30))
             valid=False
             if entered:
                 with db.connect(dsn) as c:
-                    db.auth(c,user)
-                    try:
-                        entered_label=db.client(c,entered,True)
-                        st.success(entered_label); valid=True
-                    except ValueError:
-                        st.warning('Cliente no encontrado o sin nombre validado. Cargá el nombre de fantasía manualmente.')
-            if not valid:
-                if not entered: st.caption('Si el cliente no tiene código ERP, ingresá directamente su nombre de fantasía.')
-                manual_fantasy=st.text_input('Nombre de fantasía (manual)',max_chars=180,key=f'manual_fantasy_{op}_{entered}',placeholder='Nombre del comercio').strip()
-                if manual_fantasy:
-                    valid=True
-                    entered_label=f'{entered} — {manual_fantasy}' if entered else manual_fantasy
-                    st.caption('Cliente informado manualmente · No modifica el maestro ERP.')
+                    try: st.success(db.client(c,entered,True)); valid=True
+                    except ValueError as e: st.warning(str(e))
         if op=='Baja':
             reason=st.text_input('Motivo de baja',max_chars=250); valid=bool(reason.strip())
         gen=st.session_state.get('scan_gen',0)
@@ -152,12 +141,12 @@ try:
                     elif a['state']=='DE BAJA': st.error('Equipo dado de baja.')
                     elif a['state']=='EN STOCK': st.success('Equipo en stock.')
                     elif a['state']=='INSTALADO': st.info('Equipo colocado.')
-                    show_snapshot({**a,'current_label':label,'entered_label':entered_label})
+                    show_snapshot({**a,'current_label':label})
                     if pending: st.warning('Este activo tiene una solicitud pendiente.')
                     already=any(r['asset_id']==a['asset_id'] for r in rows)
                     if already: st.warning('Ya está en el carrito.')
                     if st.button('Agregar al carrito',type='primary',use_container_width=True,disabled=not valid or bool(validate_asset(a)) or pending or already):
-                        db.add(dsn,user,a['asset_id'],op,entered,reason,manual_fantasy); st.session_state.scan_gen=gen+1; st.session_state.added=True; st.rerun()
+                        db.add(dsn,user,a['asset_id'],op,entered,reason); st.session_state.scan_gen=gen+1; st.session_state.added=True; st.rerun()
     elif page=='Carrito':
         st.subheader('Mi carrito'); counts(rows)
         st.button('← Seguir escaneando',key='back_to_scan',use_container_width=True,on_click=navigate,args=('Nueva solicitud',))
@@ -223,101 +212,50 @@ try:
                                 au=db.auth(c,user,admin=True); c.execute("UPDATE users SET password_hash=%s,version=version+1,failures=0,locked_until=NULL WHERE id=%s AND role='supervisor'",(db.ph.hash(new),u['id'])); db.audit(c,au,'usuario_reset',{'usuario':u['username']})
                             st.success('Contraseña actualizada.')
     elif page=='Actualizar bases' and admin:
-        st.subheader('Actualización de bases')
-        update_kind=st.radio('Qué querés actualizar',['Depósitos: stock por localidad','Maestro general ERP'],key='update_kind')
-        if update_kind=='Depósitos: stock por localidad':
-            st.caption('Depósito 8: Trelew · Depósito 14: Puerto Madryn. Solo se modifica la asignación de localidad; no se reemplaza el maestro ERP.')
-            source=st.radio('Origen',['Google Drive','Cargar Excel manualmente'],key='depot_source')
-            if source=='Google Drive':
-                st.write('HELADERAS TRELEW.xlsx · HELADERAS MADRYN.xlsx'); ready=True
-            else:
-                tf=st.file_uploader('Stock Trelew',type=['xlsx'],key='stock_trelew'); mf=st.file_uploader('Stock Madryn',type=['xlsx'],key='stock_madryn'); ready=bool(tf and mf)
-            if st.button('Analizar stock por depósito',type='primary',disabled=not ready,use_container_width=True):
-                st.session_state.pop('depots_preview',None)
-                try:
-                    with st.spinner('Leyendo los dos listados…'):
-                        if source=='Google Drive':
-                            tf=drive_file(setting('DRIVE_STOCK_TRELEW_FILE_ID',STOCK_TRELEW_FILE)); mf=drive_file(setting('DRIVE_STOCK_MADRYN_FILE_ID',STOCK_MADRYN_FILE))
-                        mapping,stats=parse_stock_depots(tf,mf)
-                        summary,rejected=db.preview_stock_depots(dsn,user,mapping,stats)
-                        st.session_state.depots_preview=(mapping,stats,summary,rejected)
-                except ValueError as e: st.warning(str(e))
-                except Exception: st.error('No se pudieron leer los listados. Revisá que ambos Excel estén compartidos con la cuenta de servicio.')
-            if 'depots_preview' in st.session_state:
-                mapping,stats,summary,rejected=st.session_state.depots_preview
-                st.write(f"Trelew: {summary['asignables_trelew']} · Madryn: {summary['asignables_madryn']} activos asignables")
-                st.json(summary)
-                if rejected: st.dataframe(rejected,hide_index=True,use_container_width=True)
-                if st.button('Confirmar localidades de stock',type='primary',use_container_width=True):
-                    result,excluded=db.sync_stock_depots(dsn,user,mapping,stats); st.session_state.pop('depots_preview',None); st.success('Depósitos actualizados. El maestro ERP se mantuvo intacto.'); st.json(result)
+        st.subheader('Maestros ERP'); st.caption('Se reemplaza el maestro vigente; las solicitudes históricas conservan sus datos originales.')
+        source=st.radio('Origen',['Google Drive','Cargar Excel manualmente'])
+        if source=='Google Drive':
+            st.write('reporte de clientes.xlsx · HELADERAS.xlsx')
+            ready=True
         else:
-            st.subheader('Maestros ERP'); st.caption('Se reemplaza el maestro vigente; las solicitudes históricas conservan sus datos originales.')
-            source=st.radio('Origen',['Google Drive','Cargar Excel manualmente'])
-            if source=='Google Drive':
-                master_id=setting('DRIVE_FULL_ASSET_FILE_ID',ASSET_FILE)
-                st.write('reporte de clientes.xlsx · Maestro TOTAL de activos')
-                stock_ids={setting('DRIVE_STOCK_TRELEW_FILE_ID',STOCK_TRELEW_FILE),setting('DRIVE_STOCK_MADRYN_FILE_ID',STOCK_MADRYN_FILE)}
-                ready=bool(master_id and master_id not in stock_ids)
-                if not ready: st.warning('El antiguo maestro fue reemplazado por un listado de stock. Configurá DRIVE_FULL_ASSET_FILE_ID con el ID del archivo TOTAL, o cargalo manualmente.')
-            else:
-                cf=st.file_uploader('Reporte de clientes',type=['xlsx'],key='clients'); af=st.file_uploader('HELADERAS',type=['xlsx'],key='assets'); ready=bool(cf and af)
-            if st.button('Analizar y actualizar bases',type='primary',disabled=not ready):
-                try:
-                    with st.spinner('Leyendo y validando los maestros…'):
-                        if source=='Google Drive': cf=drive_file(setting('DRIVE_CLIENT_FILE_ID',CLIENT_FILE)); af=drive_file(master_id)
-                        cr,ar,stats=parse_masters(cf,af); st.session_state.sync_preview=(cr,ar,stats)
-                except Exception as e:
-                    st.session_state.pop('sync_preview',None); st.error('No se pudieron leer los maestros. Revisá permisos de Drive, los IDs y las columnas de los Excel.')
-                    if isinstance(e,ValueError): st.caption(str(e))
-            if 'sync_preview' in st.session_state:
-                cr,ar,stats=st.session_state.sync_preview; st.json(stats)
-                if st.button('Confirmar sincronización',type='primary'):
-                    result=db.sync(dsn,user,cr,ar,stats); st.session_state.pop('sync_preview'); st.success('Bases actualizadas.'); st.json(result)
+            cf=st.file_uploader('Reporte de clientes',type=['xlsx'],key='clients'); af=st.file_uploader('HELADERAS',type=['xlsx'],key='assets'); ready=bool(cf and af)
+        if st.button('Analizar y actualizar bases',type='primary',disabled=not ready):
+            try:
+                with st.spinner('Leyendo y validando los maestros…'):
+                    if source=='Google Drive': cf=drive_file(setting('DRIVE_CLIENT_FILE_ID',CLIENT_FILE)); af=drive_file(setting('DRIVE_ASSET_FILE_ID',ASSET_FILE))
+                    cr,ar,stats=parse_masters(cf,af); st.session_state.sync_preview=(cr,ar,stats)
+            except Exception as e:
+                st.session_state.pop('sync_preview',None); st.error('No se pudieron leer los maestros. Revisá permisos de Drive, los IDs y las columnas de los Excel.')
+                if isinstance(e,ValueError): st.caption(str(e))
+        if 'sync_preview' in st.session_state:
+            cr,ar,stats=st.session_state.sync_preview; st.json(stats)
+            if st.button('Confirmar sincronización',type='primary'):
+                result=db.sync(dsn,user,cr,ar,stats); st.session_state.pop('sync_preview'); st.success('Bases actualizadas.'); st.json(result)
     elif page=='Equipos y QR' and admin:
         st.subheader('Maestro de activos y etiquetas QR')
         filters=['EN STOCK','DE BAJA','INSTALADO','Todos','Inconsistencias']
         state=st.selectbox('Estado para descargar QR',filters,index=0,key='qr_state')
         query=st.text_input('Buscar activo, serie o SKU (opcional)',max_chars=100,key='qr_query').strip()
         with db.connect(dsn) as c:
-            db.auth(c,user,admin=True); candidates=c.execute("""SELECT a.asset_id,a.sku,a.serial,a.description,a.state,a.conflict,a.variants,
-                COALESCE(NULLIF(a.material,''),'SIN CLASIFICAR') AS material,
-                CASE WHEN a.state='EN STOCK' AND NOT a.conflict THEN
-                    CASE d.depot WHEN 8 THEN 'TRELEW' WHEN 14 THEN 'PUERTO MADRYN' ELSE 'SIN LOCALIDAD' END
-                    WHEN a.state='INSTALADO' THEN COALESCE(NULLIF(c.locality,''),'SIN LOCALIDAD')
-                    ELSE 'SIN LOCALIDAD' END AS locality
-                FROM assets a LEFT JOIN clients c ON c.code=a.client_code AND c.available
-                LEFT JOIN stock_depots d ON d.asset_id=a.asset_id
-                WHERE a.available AND (%s='Todos' OR (%s='Inconsistencias' AND a.conflict) OR a.state=%s)
-                AND (a.asset_id ILIKE %s OR a.serial ILIKE %s OR a.sku ILIKE %s)
-                ORDER BY a.asset_id""",(state,state,state,*(['%'+query+'%']*3))).fetchall()
-        materials=[None]+sorted({a['material'] for a in candidates})
-        material=st.selectbox('Tipo de activo',materials,format_func=lambda x:'Todos' if x is None else x,key='qr_material')
-        locations=[None]+sorted({a['locality'] for a in candidates if material is None or a['material']==material})
-        locality=st.selectbox('Localidad / depósito',locations,format_func=lambda x:'Todas' if x is None else x,key='qr_locality')
-        ar=filter_qr_rows(candidates,material,locality)
-        grouped=st.checkbox('Separar páginas por tipo de activo y localidad',value=True,key='qr_grouped')
-        st.caption('Stock: según los listados de depósitos 8 y 14. Instalados: localidad del cliente. Bajas o activos sin ubicación confirmada: SIN LOCALIDAD.')
-        if candidates and all(a['material']=='SIN CLASIFICAR' and a['locality']=='SIN LOCALIDAD' for a in candidates):
-            st.info('El maestro no tiene estos datos cargados. Usá Actualizar bases: Depósitos para stock, o Maestro general ERP si tenés el archivo total.')
+            db.auth(c,user,admin=True); ar=c.execute("SELECT asset_id,sku,serial,description,state,conflict,variants FROM assets WHERE available AND (%s='Todos' OR (%s='Inconsistencias' AND conflict) OR state=%s) AND (asset_id ILIKE %s OR serial ILIKE %s OR sku ILIKE %s) ORDER BY asset_id",(state,state,state,*(['%'+query+'%']*3))).fetchall()
         st.caption(f'{len(ar)} equipos encontrados · {state}')
         if state=='DE BAJA': st.info('Podés imprimir sus QR. Al escanearlos, seguirán bloqueados para solicitudes.')
         st.caption('Los activos con estados contradictorios se consultan en Inconsistencias.')
         # Vincular el PDF al filtro y a los datos vigentes. Nunca reutilizar un PDF de otro filtro.
-        signature=(state,query,material,locality,grouped,tuple((a['asset_id'],a['sku'],a['serial'],a['description'],a['state'],a['conflict'],a['material'],a['locality']) for a in ar))
+        signature=(state,query,tuple((a['asset_id'],a['sku'],a['serial'],a['description'],a['state'],a['conflict']) for a in ar))
         if st.session_state.get('label_signature')!=signature:
             st.session_state.pop('label_pdf',None)
             st.session_state.pop('label_signature',None)
         suffix={'EN STOCK':'STOCK','DE BAJA':'BAJAS','INSTALADO':'INSTALADOS','Todos':'TODOS','Inconsistencias':'INCONSISTENCIAS'}[state]
-        suffix += '_' + '_'.join(''.join(ch if ch.isalnum() else '_' for ch in v)[:65] for v in (material or 'TODOS',locality or 'TODAS'))
         if ar and st.button(f'Preparar QR · {len(ar)} equipos',type='primary',use_container_width=True,key='prepare_qr'):
             with st.spinner('Preparando etiquetas QR…'):
-                st.session_state.label_pdf=labels_pdf(ar,grouped=grouped)
+                st.session_state.label_pdf=labels_pdf(ar)
                 st.session_state.label_signature=signature
         if ar and st.session_state.get('label_signature')==signature and st.session_state.get('label_pdf'):
             st.download_button(f'Descargar QR · {len(ar)} equipos (PDF)',st.session_state.label_pdf,file_name=f'QR_EDF_{suffix}.pdf',mime='application/pdf',type='primary',use_container_width=True,key='download_filtered_qr')
         if not ar: st.info('No hay equipos para este filtro.')
         with st.expander('Ver equipos y descargar QR individual'):
-            st.dataframe([{'Activo':a['asset_id'],'SKU':a['sku'],'Serie':a['serial'],'Descripción':a['description'],'Estado':a['state'],'Tipo':a['material'],'Localidad':a['locality'],'Conflicto':a['conflict']} for a in ar],use_container_width=True,hide_index=True)
+            st.dataframe([{k:v for k,v in a.items() if k!='variants'} for a in ar],use_container_width=True,hide_index=True)
             selected=st.selectbox('Detalle de activo',[None]+ar,format_func=lambda a:'Seleccionar' if a is None else a['asset_id'],key='qr_detail')
             if selected and selected['conflict']: st.warning('Registros originales en conflicto'); st.json(selected['variants'])
             if selected: st.download_button('Etiqueta QR individual',labels_pdf([selected]),file_name='QR_EDF_individual.pdf',mime='application/pdf',use_container_width=True)
