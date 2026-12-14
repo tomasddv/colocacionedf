@@ -108,14 +108,25 @@ try:
         counts(rows)
         if st.session_state.pop('added',False): st.success('Equipo agregado al carrito.')
         op=st.radio('Tipo de movimiento',OPS if admin else OPS[:2],horizontal=True)
-        entered=''; reason=''; valid=True
-        if op=='Contracomodato':
-            entered=code(st.text_input('Código de cliente',max_chars=30))
+        entered=''; reason=''; manual_fantasy=''; valid=True; entered_label=''
+        if op in ('Comodato','Contracomodato'):
+            entered=code(st.text_input('Código de cliente',max_chars=30,key=f'client_code_{op}',placeholder='Ej.: 5549'))
             valid=False
             if entered:
                 with db.connect(dsn) as c:
-                    try: st.success(db.client(c,entered,True)); valid=True
-                    except ValueError as e: st.warning(str(e))
+                    db.auth(c,user)
+                    try:
+                        entered_label=db.client(c,entered,True)
+                        st.success(entered_label); valid=True
+                    except ValueError:
+                        st.warning('Cliente no encontrado o sin nombre validado. Cargá el nombre de fantasía manualmente.')
+            if not valid:
+                if not entered: st.caption('Si el cliente no tiene código ERP, ingresá directamente su nombre de fantasía.')
+                manual_fantasy=st.text_input('Nombre de fantasía (manual)',max_chars=180,key=f'manual_fantasy_{op}_{entered}',placeholder='Nombre del comercio').strip()
+                if manual_fantasy:
+                    valid=True
+                    entered_label=f'{entered} — {manual_fantasy}' if entered else manual_fantasy
+                    st.caption('Cliente informado manualmente · No modifica el maestro ERP.')
         if op=='Baja':
             reason=st.text_input('Motivo de baja',max_chars=250); valid=bool(reason.strip())
         gen=st.session_state.get('scan_gen',0)
@@ -141,12 +152,12 @@ try:
                     elif a['state']=='DE BAJA': st.error('Equipo dado de baja.')
                     elif a['state']=='EN STOCK': st.success('Equipo en stock.')
                     elif a['state']=='INSTALADO': st.info('Equipo colocado.')
-                    show_snapshot({**a,'current_label':label})
+                    show_snapshot({**a,'current_label':label,'entered_label':entered_label})
                     if pending: st.warning('Este activo tiene una solicitud pendiente.')
                     already=any(r['asset_id']==a['asset_id'] for r in rows)
                     if already: st.warning('Ya está en el carrito.')
                     if st.button('Agregar al carrito',type='primary',use_container_width=True,disabled=not valid or bool(validate_asset(a)) or pending or already):
-                        db.add(dsn,user,a['asset_id'],op,entered,reason); st.session_state.scan_gen=gen+1; st.session_state.added=True; st.rerun()
+                        db.add(dsn,user,a['asset_id'],op,entered,reason,manual_fantasy); st.session_state.scan_gen=gen+1; st.session_state.added=True; st.rerun()
     elif page=='Carrito':
         st.subheader('Mi carrito'); counts(rows)
         st.button('← Seguir escaneando',key='back_to_scan',use_container_width=True,on_click=navigate,args=('Nueva solicitud',))

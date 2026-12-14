@@ -86,10 +86,10 @@ def request_pdf(header, rows):
         group=[r for r in rows if r['operation']==op]
         if not group: continue
         story.append(Paragraph(f'{op.upper()} — {len(group)}',styles['Heading2']))
-        data=[[p(v) for v in ('SKU','Descripción','N.º serie','N.º activo','Estado ERP','Cliente actual','Cliente informado','Motivo')]]
+        data=[[p(v) for v in ('SKU','Descripción','N.º serie','N.º activo','Estado ERP','Cliente informado')]]
         for r in group:
-            data.append([p(r.get(k)) for k in ('sku','description','serial','asset_id','state','current_label','entered_label','reason')])
-        t=Table(data,colWidths=[42,150,78,90,66,124,124,92],repeatRows=1,hAlign='LEFT')
+            data.append([p(r.get(k)) for k in ('sku','description','serial','asset_id','state','entered_label')])
+        t=Table(data,colWidths=[58,216,90,112,85,204],repeatRows=1,hAlign='LEFT')
         t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e1eaf2')),('VALIGN',(0,0),(-1,-1),'TOP'),('GRID',(0,0),(-1,-1),.35,colors.HexColor('#c8d0da')),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor('#f5f7fa')]),('TOPPADDING',(0,0),(-1,-1),5),('BOTTOMPADDING',(0,0),(-1,-1),5)])); story += [t,Spacer(1,12)]
     story.append(Paragraph('Solicitud administrativa. No acredita ejecución del movimiento en el ERP.',styles['Italic']))
     def footer(canvas,doc):

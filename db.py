@@ -58,19 +58,43 @@ def client(c,code,required=False):
         return f'{code} — Sin nombre validado'
     return f"{code} — {r['fantasy']}"
 
-def snapshot(c,a,op,entered,reason):
-    if err:=validate_asset(a): raise ValueError(err)
-    return {**{k:a[k] for k in ('asset_id','sku','serial','description','state','client_code')},'current_label':client(c,a['client_code']),'entered_label':client(c,entered,True) if op=='Contracomodato' else '', 'operation':op,'reason':reason if op=='Baja' else ''}
+def informed_client(c, op, entered, manual_fantasy=''):
+    if op not in ('Comodato','Contracomodato'): return ''
+    entered=entered.strip()
+    manual_fantasy=manual_fantasy.strip()
+    if len(entered)>30 or len(manual_fantasy)>180:
+        raise ValueError('El código o nombre de fantasía supera el máximo permitido.')
+    if entered:
+        try:
+            label=client(c,entered,True)
+        except ValueError:
+            pass
+        else:
+            if manual_fantasy:
+                raise ValueError('El cliente existe en el maestro. Usá su nombre de fantasía registrado.')
+            return label
+    if not manual_fantasy:
+        raise ValueError('Ingresá un cliente válido o el nombre de fantasía manual.')
+    return f'{entered} — {manual_fantasy}' if entered else manual_fantasy
 
-def add(dsn,user,asset,op,entered,reason):
+def snapshot(c,a,op,entered,reason,manual_fantasy=''):
+    if err:=validate_asset(a): raise ValueError(err)
+    s={**{k:a[k] for k in ('asset_id','sku','serial','description','state','client_code')},'current_label':client(c,a['client_code']),'entered_label':informed_client(c,op,entered,manual_fantasy), 'operation':op,'reason':reason if op=='Baja' else ''}
+    if manual_fantasy and op in ('Comodato','Contracomodato'):
+        s['manual_fantasy']=manual_fantasy.strip()
+    return s
+
+def add(dsn,user,asset,op,entered,reason,manual_fantasy=''):
     if op not in OPS: raise ValueError('Movimiento inválido.')
+    entered=entered.strip() if op in ('Comodato','Contracomodato') else ''
+    manual_fantasy=manual_fantasy.strip() if op in ('Comodato','Contracomodato') else ''
     with connect(dsn) as c:
         u=auth(c,user,admin=op=='Baja',lock=True)
         a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR SHARE',(asset,)).fetchone()
         if op=='Baja' and not reason.strip(): raise ValueError('Ingresá un motivo.')
         if c.execute('SELECT 1 FROM request_items WHERE asset_id=%s AND pending',(asset,)).fetchone(): raise ValueError('El equipo tiene una solicitud pendiente.')
-        s=snapshot(c,a,op,entered,reason)
-        cur=c.execute('INSERT INTO carts(user_id,asset_id,operation,entered_code,reason,snapshot) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(u['id'],asset,op,entered if op=='Contracomodato' else '',reason if op=='Baja' else '',Jsonb(s)))
+        s=snapshot(c,a,op,entered,reason,manual_fantasy)
+        cur=c.execute('INSERT INTO carts(user_id,asset_id,operation,entered_code,reason,snapshot) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(u['id'],asset,op,entered,reason if op=='Baja' else '',Jsonb(s)))
         if not cur.rowcount: raise ValueError('Este activo ya está en tu carrito.')
 
 def confirm(dsn,user):
@@ -81,7 +105,9 @@ def confirm(dsn,user):
         for r in rows:
             if r['operation']=='Baja' and u['role']!='admin': raise PermissionError('Baja reservada al administrador.')
             a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR UPDATE',(r['asset_id'],)).fetchone()
-            s=snapshot(c,a,r['operation'],r['entered_code'],r['reason'])
+            if r['operation'] in ('Comodato','Contracomodato') and not r['snapshot'].get('entered_label'):
+                raise ValueError(f"Falta el cliente informado de {r['asset_id']}. Quitalo del carrito y volvé a cargarlo.")
+            s=snapshot(c,a,r['operation'],r['entered_code'],r['reason'],r['snapshot'].get('manual_fantasy',''))
             if s!=r['snapshot']: raise ValueError(f"Cambió la información de {r['asset_id']}. Quitalo y volvé a escanearlo.")
             if c.execute('SELECT 1 FROM request_items WHERE asset_id=%s AND pending',(r['asset_id'],)).fetchone(): raise ValueError(f"{r['asset_id']} ya tiene solicitud pendiente.")
         h=c.execute('INSERT INTO requests(user_id,username) VALUES(%s,%s) RETURNING *',(u['id'],u['username'])).fetchone()
