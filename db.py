@@ -4,7 +4,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
-from core import OPS, validate_asset, asset_code
+from core import OPS, validate_asset, asset_code, DEPOTS
 from datetime import datetime, timezone
 
 ph=PasswordHasher()
@@ -21,6 +21,7 @@ def init(dsn, admin, password):
         c.execute(Path(__file__).with_name('schema.sql').read_text())
         c.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS locality text NOT NULL DEFAULT ''")
         c.execute("ALTER TABLE assets ADD COLUMN IF NOT EXISTS material text NOT NULL DEFAULT ''")
+        c.execute("CREATE TABLE IF NOT EXISTS stock_depots (asset_id text PRIMARY KEY REFERENCES assets(asset_id), depot smallint NOT NULL CHECK(depot IN (8,14)), updated_at timestamptz NOT NULL DEFAULT now())")
         if not c.execute("SELECT 1 FROM users WHERE role='admin' LIMIT 1").fetchone():
             if len(password)<12 or password=='REEMPLAZAR_CON_CONTRASENA_SEGURA' or not admin.strip(): raise ValueError('Configurar usuario administrador y contraseña inicial de al menos 12 caracteres.')
             c.execute("INSERT INTO users(username,password_hash,role) VALUES(%s,%s,'admin')",(admin.strip().lower(),ph.hash(password)))
@@ -124,6 +125,8 @@ def load_request(dsn,user,rid):
         rows=c.execute('SELECT snapshot FROM request_items WHERE request_id=%s ORDER BY asset_id',(rid,)).fetchall(); return h,[r['snapshot'] for r in rows]
 
 def sync(dsn,user,clients,assets,stats):
+    if not {'INSTALADO','DE BAJA','EN STOCK'}.issubset({a[5] for a in assets}):
+        raise ValueError('El maestro no contiene los tres estados. No se modificó la base general.')
     with connect(dsn) as c:
         u=auth(c,user,admin=True); c.execute('SELECT pg_advisory_xact_lock(82334902)')
         old={r['asset_id']:r['state'] for r in c.execute('SELECT asset_id,state FROM assets WHERE available').fetchall()}
@@ -132,3 +135,39 @@ def sync(dsn,user,clients,assets,stats):
             cur.executemany('INSERT INTO clients(code,fantasy,conflict,locality) VALUES(%s,%s,%s,%s) ON CONFLICT(code) DO UPDATE SET fantasy=excluded.fantasy,conflict=excluded.conflict,locality=excluded.locality,available=true',clients)
             cur.executemany('INSERT INTO assets(asset_id,sku,serial,description,client_code,state,conflict,variants,material) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(asset_id) DO UPDATE SET sku=excluded.sku,serial=excluded.serial,description=excluded.description,client_code=excluded.client_code,state=excluded.state,conflict=excluded.conflict,variants=excluded.variants,material=excluded.material,available=true',[(*a[:7],Jsonb(a[7]),a[8]) for a in assets])
         result={**stats,'nuevos':sum(a[0] not in old for a in assets),'cambio_estado':sum(a[0] in old and old[a[0]]!=a[5] for a in assets),'ausentes':len(set(old)-{a[0] for a in assets})}; audit(c,u,'sincronizacion',result); return result
+
+
+def check_stock_depots(c, mapping, stats):
+    valid=[]; rejected=[]
+    existing={a['asset_id']:a for a in c.execute('SELECT asset_id,state,conflict,available FROM assets WHERE asset_id=ANY(%s)',([a for a,_ in mapping],)).fetchall()}
+    for asset,depot in mapping:
+        a=existing.get(asset)
+        if depot not in DEPOTS:
+            raise ValueError('Depósito desconocido.')
+        if not a or not a['available'] or a['state']!='EN STOCK' or a['conflict']:
+            rejected.append({'Activo':asset,'Depósito':DEPOTS[depot],'Motivo':'No figura como stock válido en el maestro'})
+        else:
+            valid.append((asset,depot))
+    summary={**stats,'asignables_trelew':sum(d==8 for _,d in valid),'asignables_madryn':sum(d==14 for _,d in valid),'excluidos_por_maestro':len(rejected)}
+    return valid,summary,rejected
+
+
+def preview_stock_depots(dsn,user,mapping,stats):
+    with connect(dsn) as c:
+        auth(c,user,admin=True)
+        _,summary,rejected=check_stock_depots(c,mapping,stats)
+        return summary,rejected
+
+
+def sync_stock_depots(dsn,user,mapping,stats):
+    with connect(dsn) as c:
+        u=auth(c,user,admin=True); c.execute('SELECT pg_advisory_xact_lock(82334902)')
+        valid,summary,rejected=check_stock_depots(c,mapping,stats)
+        if not valid:
+            raise ValueError('Ningún activo coincide con el stock vigente. No se modificó la asignación anterior.')
+        # Replace ONLY warehouse mapping. Never mark an asset unavailable or change its ERP state.
+        c.execute('DELETE FROM stock_depots')
+        with c.cursor() as cur:
+            cur.executemany('INSERT INTO stock_depots(asset_id,depot) VALUES(%s,%s)',valid)
+        audit(c,u,'sincronizacion_depositos',summary)
+        return summary,rejected

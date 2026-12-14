@@ -8,7 +8,11 @@ import pandas as pd
 OPS = ('Comodato', 'Contracomodato', 'Baja')
 STATES = {'INSTALADO', 'EN STOCK', 'DE BAJA'}
 CLIENT_FILE = '1VrxE5Tu1T_ruYkKf4eW3uiGoKlJcpCA6'
-ASSET_FILE = '1FyKg0XHnVT3jhk3Kf6LMJZE3DY2aidXu'
+# El antiguo maestro total fue reemplazado por el listado de stock Trelew.
+ASSET_FILE = ''
+STOCK_TRELEW_FILE = '1FyKg0XHnVT3jhk3Kf6LMJZE3DY2aidXu'
+STOCK_MADRYN_FILE = '1ujVQHyGFgYKhaZWdXkXj-ZyvK1l902_u'
+DEPOTS = {8: 'TRELEW', 14: 'PUERTO MADRYN'}
 
 def clean(v):
     if pd.isna(v): return ''
@@ -28,6 +32,35 @@ def unique_metadata(values, conflict_label):
 def filter_qr_rows(rows, material=None, locality=None):
     return [r for r in rows if (material is None or r['material']==material) and (locality is None or r['locality']==locality)]
 
+def parse_stock_depots(trelew_file, madryn_file):
+    """Read both complete stock lists, without modifying the ERP master."""
+    by_asset = defaultdict(set)
+    signatures = defaultdict(set)
+    stats = {'filas_trelew': 0, 'filas_madryn': 0, 'filas_sin_activo': 0}
+    for depot, source, label in ((8, trelew_file, 'trelew'), (14, madryn_file, 'madryn')):
+        frame = pd.read_excel(source, dtype=str, keep_default_na=False)
+        frame.columns = frame.columns.str.strip()
+        required = {'Numero de Activo', 'Estado'}
+        if not required.issubset(frame.columns):
+            raise ValueError(f'{DEPOTS[depot]}: faltan columnas {sorted(required-set(frame.columns))}')
+        if frame.empty:
+            raise ValueError(f'El archivo de {DEPOTS[depot]} está vacío. No se reemplazó la asignación anterior.')
+        stats['filas_'+label] = len(frame)
+        for r in frame.to_dict('records'):
+            if clean(r['Estado']).upper() != 'EN STOCK':
+                raise ValueError(f'{DEPOTS[depot]}: hay registros que no están EN STOCK. Revisá el archivo.')
+            asset = asset_code(r['Numero de Activo'])
+            if not asset or not re.sub(r'[^A-Z1-9]', '', asset):
+                stats['filas_sin_activo'] += 1
+                continue
+            by_asset[asset].add(depot)
+            signatures[asset].add(tuple(clean(r.get(k,'')) for k in ('Articulo','Numero de Serie','Descripcion Articulo','Tipo de Material')))
+    conflicts = sorted(a for a, depots in by_asset.items() if len(depots)!=1 or len(signatures[a])!=1)
+    mapping = [(a,next(iter(depots))) for a,depots in sorted(by_asset.items()) if a not in conflicts]
+    if not mapping:
+        raise ValueError('No hay activos identificables para asignar a depósitos.')
+    return mapping, {**stats, 'conflictos_en_archivos': conflicts, 'activos_candidatos': len(mapping)}
+
 def parse_masters(client_file, asset_file):
     c = pd.read_excel(client_file, dtype=str, keep_default_na=False)
     a = pd.read_excel(asset_file, dtype=str, keep_default_na=False)
@@ -36,6 +69,8 @@ def parse_masters(client_file, asset_file):
     req_a = {'Articulo','Numero de Serie','Numero de Activo','Descripcion Articulo','Cliente','Estado','Tipo de Material'}
     if not req_c.issubset(c.columns) or not req_a.issubset(a.columns):
         raise ValueError(f'Columnas faltantes: clientes {sorted(req_c-set(c.columns))}; activos {sorted(req_a-set(a.columns))}')
+    if not {'INSTALADO','DE BAJA','EN STOCK'}.issubset({clean(v).upper() for v in a['Estado']}):
+        raise ValueError('La sincronización general requiere el maestro TOTAL (instalados, bajas y stock). Usá Actualizar depósitos para los listados parciales.')
     clients = defaultdict(set); localities = defaultdict(set)
     for r in c.to_dict('records'):
         k = code(r['Cliente']); n = clean(r['Nombre de fantasia'])

@@ -4,7 +4,7 @@ from pathlib import Path
 import streamlit.components.v1 as components
 import streamlit as st
 import psycopg
-from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf, filter_qr_rows
+from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf, filter_qr_rows, STOCK_TRELEW_FILE, STOCK_MADRYN_FILE, parse_stock_depots
 import db
 from argon2 import PasswordHasher
 
@@ -223,25 +223,56 @@ try:
                                 au=db.auth(c,user,admin=True); c.execute("UPDATE users SET password_hash=%s,version=version+1,failures=0,locked_until=NULL WHERE id=%s AND role='supervisor'",(db.ph.hash(new),u['id'])); db.audit(c,au,'usuario_reset',{'usuario':u['username']})
                             st.success('Contraseña actualizada.')
     elif page=='Actualizar bases' and admin:
-        st.subheader('Maestros ERP'); st.caption('Se reemplaza el maestro vigente; las solicitudes históricas conservan sus datos originales.')
-        source=st.radio('Origen',['Google Drive','Cargar Excel manualmente'])
-        if source=='Google Drive':
-            st.write('reporte de clientes.xlsx · HELADERAS.xlsx')
-            ready=True
+        st.subheader('Actualización de bases')
+        update_kind=st.radio('Qué querés actualizar',['Depósitos: stock por localidad','Maestro general ERP'],key='update_kind')
+        if update_kind=='Depósitos: stock por localidad':
+            st.caption('Depósito 8: Trelew · Depósito 14: Puerto Madryn. Solo se modifica la asignación de localidad; no se reemplaza el maestro ERP.')
+            source=st.radio('Origen',['Google Drive','Cargar Excel manualmente'],key='depot_source')
+            if source=='Google Drive':
+                st.write('HELADERAS TRELEW.xlsx · HELADERAS MADRYN.xlsx'); ready=True
+            else:
+                tf=st.file_uploader('Stock Trelew',type=['xlsx'],key='stock_trelew'); mf=st.file_uploader('Stock Madryn',type=['xlsx'],key='stock_madryn'); ready=bool(tf and mf)
+            if st.button('Analizar stock por depósito',type='primary',disabled=not ready,use_container_width=True):
+                st.session_state.pop('depots_preview',None)
+                try:
+                    with st.spinner('Leyendo los dos listados…'):
+                        if source=='Google Drive':
+                            tf=drive_file(setting('DRIVE_STOCK_TRELEW_FILE_ID',STOCK_TRELEW_FILE)); mf=drive_file(setting('DRIVE_STOCK_MADRYN_FILE_ID',STOCK_MADRYN_FILE))
+                        mapping,stats=parse_stock_depots(tf,mf)
+                        summary,rejected=db.preview_stock_depots(dsn,user,mapping,stats)
+                        st.session_state.depots_preview=(mapping,stats,summary,rejected)
+                except ValueError as e: st.warning(str(e))
+                except Exception: st.error('No se pudieron leer los listados. Revisá que ambos Excel estén compartidos con la cuenta de servicio.')
+            if 'depots_preview' in st.session_state:
+                mapping,stats,summary,rejected=st.session_state.depots_preview
+                st.write(f"Trelew: {summary['asignables_trelew']} · Madryn: {summary['asignables_madryn']} activos asignables")
+                st.json(summary)
+                if rejected: st.dataframe(rejected,hide_index=True,use_container_width=True)
+                if st.button('Confirmar localidades de stock',type='primary',use_container_width=True):
+                    result,excluded=db.sync_stock_depots(dsn,user,mapping,stats); st.session_state.pop('depots_preview',None); st.success('Depósitos actualizados. El maestro ERP se mantuvo intacto.'); st.json(result)
         else:
-            cf=st.file_uploader('Reporte de clientes',type=['xlsx'],key='clients'); af=st.file_uploader('HELADERAS',type=['xlsx'],key='assets'); ready=bool(cf and af)
-        if st.button('Analizar y actualizar bases',type='primary',disabled=not ready):
-            try:
-                with st.spinner('Leyendo y validando los maestros…'):
-                    if source=='Google Drive': cf=drive_file(setting('DRIVE_CLIENT_FILE_ID',CLIENT_FILE)); af=drive_file(setting('DRIVE_ASSET_FILE_ID',ASSET_FILE))
-                    cr,ar,stats=parse_masters(cf,af); st.session_state.sync_preview=(cr,ar,stats)
-            except Exception as e:
-                st.session_state.pop('sync_preview',None); st.error('No se pudieron leer los maestros. Revisá permisos de Drive, los IDs y las columnas de los Excel.')
-                if isinstance(e,ValueError): st.caption(str(e))
-        if 'sync_preview' in st.session_state:
-            cr,ar,stats=st.session_state.sync_preview; st.json(stats)
-            if st.button('Confirmar sincronización',type='primary'):
-                result=db.sync(dsn,user,cr,ar,stats); st.session_state.pop('sync_preview'); st.success('Bases actualizadas.'); st.json(result)
+            st.subheader('Maestros ERP'); st.caption('Se reemplaza el maestro vigente; las solicitudes históricas conservan sus datos originales.')
+            source=st.radio('Origen',['Google Drive','Cargar Excel manualmente'])
+            if source=='Google Drive':
+                master_id=setting('DRIVE_FULL_ASSET_FILE_ID',ASSET_FILE)
+                st.write('reporte de clientes.xlsx · Maestro TOTAL de activos')
+                stock_ids={setting('DRIVE_STOCK_TRELEW_FILE_ID',STOCK_TRELEW_FILE),setting('DRIVE_STOCK_MADRYN_FILE_ID',STOCK_MADRYN_FILE)}
+                ready=bool(master_id and master_id not in stock_ids)
+                if not ready: st.warning('El antiguo maestro fue reemplazado por un listado de stock. Configurá DRIVE_FULL_ASSET_FILE_ID con el ID del archivo TOTAL, o cargalo manualmente.')
+            else:
+                cf=st.file_uploader('Reporte de clientes',type=['xlsx'],key='clients'); af=st.file_uploader('HELADERAS',type=['xlsx'],key='assets'); ready=bool(cf and af)
+            if st.button('Analizar y actualizar bases',type='primary',disabled=not ready):
+                try:
+                    with st.spinner('Leyendo y validando los maestros…'):
+                        if source=='Google Drive': cf=drive_file(setting('DRIVE_CLIENT_FILE_ID',CLIENT_FILE)); af=drive_file(master_id)
+                        cr,ar,stats=parse_masters(cf,af); st.session_state.sync_preview=(cr,ar,stats)
+                except Exception as e:
+                    st.session_state.pop('sync_preview',None); st.error('No se pudieron leer los maestros. Revisá permisos de Drive, los IDs y las columnas de los Excel.')
+                    if isinstance(e,ValueError): st.caption(str(e))
+            if 'sync_preview' in st.session_state:
+                cr,ar,stats=st.session_state.sync_preview; st.json(stats)
+                if st.button('Confirmar sincronización',type='primary'):
+                    result=db.sync(dsn,user,cr,ar,stats); st.session_state.pop('sync_preview'); st.success('Bases actualizadas.'); st.json(result)
     elif page=='Equipos y QR' and admin:
         st.subheader('Maestro de activos y etiquetas QR')
         filters=['EN STOCK','DE BAJA','INSTALADO','Todos','Inconsistencias']
@@ -250,20 +281,24 @@ try:
         with db.connect(dsn) as c:
             db.auth(c,user,admin=True); candidates=c.execute("""SELECT a.asset_id,a.sku,a.serial,a.description,a.state,a.conflict,a.variants,
                 COALESCE(NULLIF(a.material,''),'SIN CLASIFICAR') AS material,
-                COALESCE(NULLIF(c.locality,''),'SIN LOCALIDAD') AS locality
+                CASE WHEN a.state='EN STOCK' AND NOT a.conflict THEN
+                    CASE d.depot WHEN 8 THEN 'TRELEW' WHEN 14 THEN 'PUERTO MADRYN' ELSE 'SIN LOCALIDAD' END
+                    WHEN a.state='INSTALADO' THEN COALESCE(NULLIF(c.locality,''),'SIN LOCALIDAD')
+                    ELSE 'SIN LOCALIDAD' END AS locality
                 FROM assets a LEFT JOIN clients c ON c.code=a.client_code AND c.available
+                LEFT JOIN stock_depots d ON d.asset_id=a.asset_id
                 WHERE a.available AND (%s='Todos' OR (%s='Inconsistencias' AND a.conflict) OR a.state=%s)
                 AND (a.asset_id ILIKE %s OR a.serial ILIKE %s OR a.sku ILIKE %s)
                 ORDER BY a.asset_id""",(state,state,state,*(['%'+query+'%']*3))).fetchall()
         materials=[None]+sorted({a['material'] for a in candidates})
         material=st.selectbox('Tipo de activo',materials,format_func=lambda x:'Todos' if x is None else x,key='qr_material')
         locations=[None]+sorted({a['locality'] for a in candidates if material is None or a['material']==material})
-        locality=st.selectbox('Localidad del cliente asignado',locations,format_func=lambda x:'Todas' if x is None else x,key='qr_locality')
+        locality=st.selectbox('Localidad / depósito',locations,format_func=lambda x:'Todas' if x is None else x,key='qr_locality')
         ar=filter_qr_rows(candidates,material,locality)
         grouped=st.checkbox('Separar páginas por tipo de activo y localidad',value=True,key='qr_grouped')
-        st.caption('Sin localidad: no hay cliente asignado o no hay localidad disponible en la cartera. No indica la ubicación física del depósito.')
+        st.caption('Stock: según los listados de depósitos 8 y 14. Instalados: localidad del cliente. Bajas o activos sin ubicación confirmada: SIN LOCALIDAD.')
         if candidates and all(a['material']=='SIN CLASIFICAR' and a['locality']=='SIN LOCALIDAD' for a in candidates):
-            st.info('Si acabás de instalar esta versión, actualizá ambos maestros desde Actualizar bases para cargar los nuevos campos.')
+            st.info('El maestro no tiene estos datos cargados. Usá Actualizar bases: Depósitos para stock, o Maestro general ERP si tenés el archivo total.')
         st.caption(f'{len(ar)} equipos encontrados · {state}')
         if state=='DE BAJA': st.info('Podés imprimir sus QR. Al escanearlos, seguirán bloqueados para solicitudes.')
         st.caption('Los activos con estados contradictorios se consultan en Inconsistencias.')
