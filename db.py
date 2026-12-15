@@ -87,6 +87,22 @@ def snapshot(c,a,op,entered,reason,manual_fantasy=''):
         s['manual_fantasy']=manual_fantasy.strip()
     return s
 
+def movement_conflict(op, existing_ops):
+    """One pending/cart line per operation; Baja is exclusive."""
+    existing = set(existing_ops)
+    if op in existing:
+        return f'Ya existe un {op.lower()} para este activo.'
+    if existing and (op == 'Baja' or 'Baja' in existing):
+        return 'Una baja no puede combinarse con otro movimiento del mismo activo.'
+    return None
+
+
+def pending_operations(c, asset):
+    return [r['operation'] for r in c.execute(
+        'SELECT operation FROM request_items WHERE asset_id=%s AND pending', (asset,)
+    ).fetchall()]
+
+
 def add(dsn,user,asset,op,entered,reason,manual_fantasy=''):
     if op not in OPS: raise ValueError('Movimiento inválido.')
     entered=entered.strip() if op in ('Comodato','Contracomodato') else ''
@@ -95,24 +111,28 @@ def add(dsn,user,asset,op,entered,reason,manual_fantasy=''):
         u=auth(c,user,admin=op=='Baja',lock=True)
         a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR SHARE',(asset,)).fetchone()
         if op=='Baja' and not reason.strip(): raise ValueError('Ingresá un motivo.')
-        if c.execute('SELECT 1 FROM request_items WHERE asset_id=%s AND pending',(asset,)).fetchone(): raise ValueError('El equipo tiene una solicitud pendiente.')
+        pending = pending_operations(c,asset)
+        if err := movement_conflict(op,pending): raise ValueError('Solicitud pendiente: '+err)
+        in_cart = [r['operation'] for r in c.execute('SELECT operation FROM carts WHERE user_id=%s AND asset_id=%s',(u['id'],asset)).fetchall()]
+        if err := movement_conflict(op,in_cart): raise ValueError('Carrito: '+err)
         s=snapshot(c,a,op,entered,reason,manual_fantasy)
         cur=c.execute('INSERT INTO carts(user_id,asset_id,operation,entered_code,reason,snapshot) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING',(u['id'],asset,op,entered,reason if op=='Baja' else '',Jsonb(s)))
-        if not cur.rowcount: raise ValueError('Este activo ya está en tu carrito.')
+        if not cur.rowcount: raise ValueError('Este movimiento del activo ya está en tu carrito.')
 
 def confirm(dsn,user):
     with connect(dsn) as c:
         u=auth(c,user,lock=True)
-        rows=c.execute('SELECT * FROM carts WHERE user_id=%s ORDER BY asset_id FOR UPDATE',(u['id'],)).fetchall()
+        rows=c.execute('SELECT * FROM carts WHERE user_id=%s ORDER BY asset_id, operation FOR UPDATE',(u['id'],)).fetchall()
         if not rows: raise ValueError('Carrito vacío.')
         for r in rows:
+            if err := movement_conflict(r['operation'],[x['operation'] for x in rows if x['asset_id']==r['asset_id'] and x['operation']!=r['operation']]): raise ValueError('Carrito: '+err)
             if r['operation']=='Baja' and u['role']!='admin': raise PermissionError('Baja reservada al administrador.')
             a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR UPDATE',(r['asset_id'],)).fetchone()
             if r['operation'] in ('Comodato','Contracomodato') and not r['snapshot'].get('entered_label'):
                 raise ValueError(f"Falta el cliente informado de {r['asset_id']}. Quitalo del carrito y volvé a cargarlo.")
             s=snapshot(c,a,r['operation'],r['entered_code'],r['reason'],r['snapshot'].get('manual_fantasy',''))
             if s!=r['snapshot']: raise ValueError(f"Cambió la información de {r['asset_id']}. Quitalo y volvé a escanearlo.")
-            if c.execute('SELECT 1 FROM request_items WHERE asset_id=%s AND pending',(r['asset_id'],)).fetchone(): raise ValueError(f"{r['asset_id']} ya tiene solicitud pendiente.")
+            if err := movement_conflict(r['operation'],pending_operations(c,r['asset_id'])): raise ValueError(f"{r['asset_id']}: solicitud pendiente. {err}")
         h=c.execute('INSERT INTO requests(user_id,username) VALUES(%s,%s) RETURNING *',(u['id'],u['username'])).fetchone()
         for r in rows: c.execute('INSERT INTO request_items(request_id,asset_id,operation,snapshot) VALUES(%s,%s,%s,%s)',(h['id'],r['asset_id'],r['operation'],Jsonb(r['snapshot'])))
         c.execute('DELETE FROM carts WHERE user_id=%s',(u['id'],)); audit(c,u,'solicitud_creada',{'id':h['id'],'cantidad':len(rows)})
@@ -122,7 +142,7 @@ def load_request(dsn,user,rid):
     with connect(dsn) as c:
         u=auth(c,user); h=c.execute('SELECT * FROM requests WHERE id=%s AND (user_id=%s OR %s)',(rid,u['id'],u['role']=='admin')).fetchone()
         if not h: raise PermissionError('Solicitud no disponible.')
-        rows=c.execute('SELECT snapshot FROM request_items WHERE request_id=%s ORDER BY asset_id',(rid,)).fetchall(); return h,[r['snapshot'] for r in rows]
+        rows=c.execute('SELECT snapshot FROM request_items WHERE request_id=%s ORDER BY asset_id, operation',(rid,)).fetchall(); return h,[r['snapshot'] for r in rows]
 
 def sync(dsn,user,clients,assets,stats):
     if not {'INSTALADO','DE BAJA','EN STOCK'}.issubset({a[5] for a in assets}):

@@ -1,18 +1,6 @@
-GESTIÓN EDF - V5: STOCK POR DEPÓSITO
+GESTIÓN EDF DDV V6 — movimientos complementarios
 
-Subir app.py, core.py y db.py JUNTOS a GitHub (un mismo commit). Reiniciar Streamlit.
-No cambiar schema.sql, scanner, usuarios o credenciales de Neon.
-
-Compartir HELADERAS MADRYN.xlsx con la misma cuenta de servicio de Google Drive, permiso Lector.
-Los IDs de los dos listados están preconfigurados; no se necesitan Secrets adicionales para stock.
-
-Administrador > Actualizar bases > Depósitos: stock por localidad > Google Drive > Analizar stock por depósito > Confirmar localidades de stock.
-Alternativa: subir los dos Excel manualmente en esa misma sección.
-
-Administrador > Equipos y QR > EN STOCK > Tipo de activo > Localidad / depósito.
-Se mantiene el estado original de los activos. Se excluyen asignaciones ambiguas y activos que no figuran en stock válido.
-
-IMPORTANTE: el ID del antiguo maestro total ahora corresponde al stock de Trelew. No ejecutar la sincronización general con un archivo parcial.
-Para volver a sincronizar el maestro total, cargarlo manualmente o recuperar un Excel completo (stock, instalados y bajas) con otro ID en Drive y configurar DRIVE_FULL_ASSET_FILE_ID en Secrets. Compartirlo con la cuenta de servicio.
-La nueva tabla stock_depots se crea automáticamente al iniciar; solo se actualiza dicha tabla al sincronizar depósitos.
-Las bajas no tienen localidad confirmada en estos dos listados y quedan SIN LOCALIDAD.
+Subir app.py, db.py y schema.sql juntos (un mismo commit) en la raíz del repositorio. core.py no cambia respecto de V5 y no necesita reemplazo. Reiniciar Streamlit una vez publicado.
+La migración de schema.sql cambia las claves de carts y request_items para incluir operation, y reemplaza el índice de pendientes por activo + operación. Se ejecuta en la inicialización de la app, dentro de la transacción existente. No elimina registros. No modificar Secrets ni volver a sincronizar maestros.
+Permite un comodato y un contracomodato por activo, incluso cuando el complementario esté pendiente en otra solicitud. Si ya se confirmó uno, el nuevo queda en otra solicitud sin reemplazar la anterior. Baja incompatible con otros movimientos; se mantienen bloqueos de activos dados de baja y conflictos del maestro. Quitar una línea no quita la otra. Los contadores cuentan movimientos.
+Pruebas locales: compilación Python, matriz de combinaciones, modelo de claves en SQLite y PDF de ambos movimientos. Pendiente validar migración real PostgreSQL y operación en Streamlit.
