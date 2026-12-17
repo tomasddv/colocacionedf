@@ -9,7 +9,7 @@ OPS = ('Comodato', 'Contracomodato', 'Baja')
 STATES = {'INSTALADO', 'EN STOCK', 'DE BAJA'}
 CLIENT_FILE = '1VrxE5Tu1T_ruYkKf4eW3uiGoKlJcpCA6'
 # El antiguo maestro total fue reemplazado por el listado de stock Trelew.
-ASSET_FILE = ''
+ASSET_FILE = '174Tp-Q9YuDCkyYO8A-k1sVoyiFM3yj5j'
 STOCK_TRELEW_FILE = '1FyKg0XHnVT3jhk3Kf6LMJZE3DY2aidXu'
 STOCK_MADRYN_FILE = '1ujVQHyGFgYKhaZWdXkXj-ZyvK1l902_u'
 DEPOTS = {8: 'TRELEW', 14: 'PUERTO MADRYN'}
@@ -66,7 +66,7 @@ def parse_masters(client_file, asset_file):
     a = pd.read_excel(asset_file, dtype=str, keep_default_na=False)
     c.columns = c.columns.str.strip(); a.columns = a.columns.str.strip()
     req_c = {'Cliente','Nombre de fantasia','Descripcion localidad'}
-    req_a = {'Articulo','Numero de Serie','Numero de Activo','Descripcion Articulo','Cliente','Estado','Tipo de Material'}
+    req_a = {'Articulo','Numero de Serie','Numero de Activo','Descripcion Articulo','Cliente','Estado'}
     if not req_c.issubset(c.columns) or not req_a.issubset(a.columns):
         raise ValueError(f'Columnas faltantes: clientes {sorted(req_c-set(c.columns))}; activos {sorted(req_a-set(a.columns))}')
     if not {'INSTALADO','DE BAJA','EN STOCK'}.issubset({clean(v).upper() for v in a['Estado']}):
@@ -83,7 +83,7 @@ def parse_masters(client_file, asset_file):
     for r in a.to_dict('records'):
         k = asset_code(r['Numero de Activo'])
         if not k: skipped += 1; continue
-        material=clean(r['Tipo de Material']).upper()
+        material=clean(r.get('Tipo de Material', '')).upper()
         if material: materials[k].add(material)
         assets[k].add((clean(r['Articulo']), clean(r['Numero de Serie']), clean(r['Descripcion Articulo']), code(r['Cliente']), clean(r['Estado']).upper()))
     asset_rows=[]

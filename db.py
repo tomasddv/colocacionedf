@@ -6,6 +6,8 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 from core import OPS, validate_asset, asset_code, DEPOTS
 from datetime import datetime, timezone
+import hashlib
+import secrets
 
 ph=PasswordHasher()
 DUMMY=ph.hash('invalid-login-placeholder')
@@ -42,16 +44,58 @@ def auth(c,user,admin=False,lock=False):
     if not u or not u['active'] or u['version']!=user['version'] or (admin and u['role']!='admin'): raise PermissionError('Sesión no autorizada. Volvé a iniciar sesión.')
     return u
 
+
+def issue_session(dsn, user):
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with connect(dsn) as c:
+        current = auth(c, user)
+        c.execute("INSERT INTO persistent_sessions(token_hash,user_id,user_version,expires_at) VALUES(%s,%s,%s,now()+interval '365 days')",
+                  (token_hash, current['id'], current['version']))
+    return token
+
+
+def restore_session(dsn, token):
+    if not token or len(token) > 200:
+        return None
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    with connect(dsn) as c:
+        row = c.execute('''SELECT u.id,u.username,u.role,u.version,u.active,s.user_version,s.expires_at
+                           FROM persistent_sessions s JOIN users u ON u.id=s.user_id
+                           WHERE s.token_hash=%s''', (token_hash,)).fetchone()
+        if not row or not row['active'] or row['version'] != row['user_version'] or row['expires_at'] <= datetime.now(timezone.utc):
+            return None
+        c.execute("UPDATE persistent_sessions SET expires_at=now()+interval '365 days' WHERE token_hash=%s", (token_hash,))
+        return {k: row[k] for k in ('id', 'username', 'role', 'version')}
+
+
+def revoke_session(dsn, token):
+    if token:
+        with connect(dsn) as c:
+            c.execute('DELETE FROM persistent_sessions WHERE token_hash=%s', (hashlib.sha256(token.encode()).hexdigest(),))
+
 def audit(c,u,event,payload=None): c.execute('INSERT INTO audit(user_id,event,payload) VALUES(%s,%s,%s)',(u['id'],event,Jsonb(payload or {})))
 
 def lookup(c,value):
     v=asset_code(value)
     if v.startswith('EDF:'): v=v[4:]
-    exact=c.execute('SELECT * FROM assets WHERE asset_id=%s',(v,)).fetchone()
+    exact=c.execute('SELECT * FROM assets WHERE asset_id=%s AND available',(v,)).fetchone()
     if exact: return exact
     found=c.execute('SELECT * FROM assets WHERE serial=%s AND available LIMIT 2',(v,)).fetchall()
     if len(found)>1: raise ValueError('Número de serie no único. Escaneá el QR de activo.')
     return found[0] if found else None
+
+
+def search_assets(c, value):
+    term = asset_code(value)
+    if term.startswith('EDF:'):
+        term = term[4:]
+    if len(term) < 3:
+        return []
+    return c.execute('''SELECT * FROM assets WHERE available
+                        AND (strpos(upper(asset_id),%s)>0 OR strpos(upper(serial),%s)>0 OR strpos(upper(sku),%s)>0)
+                        ORDER BY CASE WHEN asset_id=%s THEN 0 WHEN serial=%s THEN 1 ELSE 2 END, asset_id''',
+                     (term,term,term,term,term)).fetchall()
 
 def client(c,code,required=False):
     if not code and not required: return ''
@@ -144,17 +188,33 @@ def load_request(dsn,user,rid):
         if not h: raise PermissionError('Solicitud no disponible.')
         rows=c.execute('SELECT snapshot FROM request_items WHERE request_id=%s ORDER BY asset_id, operation',(rid,)).fetchall(); return h,[r['snapshot'] for r in rows]
 
-def sync(dsn,user,clients,assets,stats):
+def source_hash(dsn, name):
+    with connect(dsn) as c:
+        row = c.execute('SELECT fingerprint FROM sync_sources WHERE name=%s', (name,)).fetchone()
+    return row['fingerprint'] if row else None
+
+
+def sync(dsn,user,clients,assets,stats,fingerprint=None):
     if not {'INSTALADO','DE BAJA','EN STOCK'}.issubset({a[5] for a in assets}):
         raise ValueError('El maestro no contiene los tres estados. No se modificó la base general.')
     with connect(dsn) as c:
-        u=auth(c,user,admin=True); c.execute('SELECT pg_advisory_xact_lock(82334902)')
+        u=auth(c,user,admin=True) if user else c.execute("SELECT id,username,role,version FROM users WHERE role='admin' AND active ORDER BY id LIMIT 1").fetchone()
+        if not u: raise PermissionError('No hay administrador activo para registrar la sincronización.')
+        c.execute('SELECT pg_advisory_xact_lock(82334902)')
+        if fingerprint:
+            previous = c.execute("SELECT fingerprint FROM sync_sources WHERE name='masters'").fetchone()
+            if previous and previous['fingerprint'] == fingerprint:
+                return {'sin_cambios': True}
         old={r['asset_id']:r['state'] for r in c.execute('SELECT asset_id,state FROM assets WHERE available').fetchall()}
         c.execute('UPDATE clients SET available=false'); c.execute('UPDATE assets SET available=false')
         with c.cursor() as cur:
             cur.executemany('INSERT INTO clients(code,fantasy,conflict,locality) VALUES(%s,%s,%s,%s) ON CONFLICT(code) DO UPDATE SET fantasy=excluded.fantasy,conflict=excluded.conflict,locality=excluded.locality,available=true',clients)
             cur.executemany('INSERT INTO assets(asset_id,sku,serial,description,client_code,state,conflict,variants,material) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(asset_id) DO UPDATE SET sku=excluded.sku,serial=excluded.serial,description=excluded.description,client_code=excluded.client_code,state=excluded.state,conflict=excluded.conflict,variants=excluded.variants,material=excluded.material,available=true',[(*a[:7],Jsonb(a[7]),a[8]) for a in assets])
-        result={**stats,'nuevos':sum(a[0] not in old for a in assets),'cambio_estado':sum(a[0] in old and old[a[0]]!=a[5] for a in assets),'ausentes':len(set(old)-{a[0] for a in assets})}; audit(c,u,'sincronizacion',result); return result
+        result={**stats,'nuevos':sum(a[0] not in old for a in assets),'cambio_estado':sum(a[0] in old and old[a[0]]!=a[5] for a in assets),'ausentes':len(set(old)-{a[0] for a in assets})}
+        if fingerprint:
+            c.execute("INSERT INTO sync_sources(name,fingerprint) VALUES('masters',%s) ON CONFLICT(name) DO UPDATE SET fingerprint=excluded.fingerprint,updated_at=now()", (fingerprint,))
+        audit(c,u,'sincronizacion',result)
+        return result
 
 
 def check_stock_depots(c, mapping, stats):
@@ -179,9 +239,15 @@ def preview_stock_depots(dsn,user,mapping,stats):
         return summary,rejected
 
 
-def sync_stock_depots(dsn,user,mapping,stats):
+def sync_stock_depots(dsn,user,mapping,stats,fingerprint=None,force=False):
     with connect(dsn) as c:
-        u=auth(c,user,admin=True); c.execute('SELECT pg_advisory_xact_lock(82334902)')
+        u=auth(c,user,admin=True) if user else c.execute("SELECT id,username,role,version FROM users WHERE role='admin' AND active ORDER BY id LIMIT 1").fetchone()
+        if not u: raise PermissionError('No hay administrador activo para registrar la sincronización.')
+        c.execute('SELECT pg_advisory_xact_lock(82334902)')
+        if fingerprint and not force:
+            previous = c.execute("SELECT fingerprint FROM sync_sources WHERE name='depots'").fetchone()
+            if previous and previous['fingerprint'] == fingerprint:
+                return {'sin_cambios': True}, []
         valid,summary,rejected=check_stock_depots(c,mapping,stats)
         if not valid:
             raise ValueError('Ningún activo coincide con el stock vigente. No se modificó la asignación anterior.')
@@ -189,5 +255,7 @@ def sync_stock_depots(dsn,user,mapping,stats):
         c.execute('DELETE FROM stock_depots')
         with c.cursor() as cur:
             cur.executemany('INSERT INTO stock_depots(asset_id,depot) VALUES(%s,%s)',valid)
+        if fingerprint:
+            c.execute("INSERT INTO sync_sources(name,fingerprint) VALUES('depots',%s) ON CONFLICT(name) DO UPDATE SET fingerprint=excluded.fingerprint,updated_at=now()", (fingerprint,))
         audit(c,u,'sincronizacion_depositos',summary)
         return summary,rejected

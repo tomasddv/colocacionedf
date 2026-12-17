@@ -1,9 +1,14 @@
 import os
+import hashlib
+import time
 from io import BytesIO
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 import streamlit.components.v1 as components
 import streamlit as st
 import psycopg
+import requests
+import extra_streamlit_components as stx
 from core import OPS, CLIENT_FILE, ASSET_FILE, parse_masters, validate_asset, decode_qr, code, request_pdf, labels_pdf, filter_qr_rows, STOCK_TRELEW_FILE, STOCK_MADRYN_FILE, parse_stock_depots
 import db
 from argon2 import PasswordHasher
@@ -30,11 +35,22 @@ if not dsn:
     st.error('Falta configurar DATABASE_URL en los Secrets de Streamlit.'); st.stop()
 
 @st.cache_resource
-def initialize(dsn, schema_version=6):
+def initialize(dsn, schema_version=7):
     db.init(dsn,setting('ADMIN_USERNAME','admin'),setting('ADMIN_PASSWORD','')); return True
-try: initialize(dsn,6)
+try: initialize(dsn,7)
 except Exception:
     st.error('No se pudo inicializar Neon. Revisá la conexión, los permisos y la contraseña inicial del administrador.'); st.stop()
+
+cookies=stx.CookieManager(key='edf_cookie_manager')
+cookie_token=cookies.get('edf_session')
+secure_cookie=st.context.url.startswith('https://')
+if 'user' not in st.session_state and cookie_token:
+    restored=db.restore_session(dsn,cookie_token)
+    if restored:
+        st.session_state.user=restored
+        st.session_state.session_token=cookie_token
+        cookies.set('edf_session',cookie_token,key='edf_restore_cookie',
+                    expires_at=datetime.now(timezone.utc)+timedelta(days=365),secure=secure_cookie,same_site='strict')
 
 if 'user' not in st.session_state:
     st.title('🧊 DDV | Gestión EDF')
@@ -44,7 +60,14 @@ if 'user' not in st.session_state:
         name=st.text_input('Usuario',max_chars=80); password=st.text_input('Contraseña',type='password',max_chars=256)
         if st.form_submit_button('Ingresar',type='primary',use_container_width=True):
             u=db.login(dsn,name,password)
-            if u: st.session_state.user=u; st.rerun()
+            if u:
+                token=db.issue_session(dsn,u)
+                cookies.set('edf_session',token,key='edf_login_cookie',
+                            expires_at=datetime.now(timezone.utc)+timedelta(days=365),secure=secure_cookie,same_site='strict')
+                st.session_state.user=u
+                st.session_state.session_token=token
+                time.sleep(.2)
+                st.rerun()
             else: st.error('Credenciales incorrectas o acceso temporalmente bloqueado.')
     st.stop()
 user=st.session_state.user
@@ -64,7 +87,12 @@ def navigate(target):
 with st.sidebar:
     st.header(user['username']); st.caption('Administrador' if admin else 'Supervisor')
     page=st.radio('Menú',pages,key='nav_page',label_visibility='collapsed')
-    if st.button('Cerrar sesión',use_container_width=True): st.session_state.clear(); st.rerun()
+    if st.button('Cerrar sesión',use_container_width=True):
+        db.revoke_session(dsn,st.session_state.get('session_token') or cookie_token)
+        cookies.delete('edf_session',key='edf_logout_cookie')
+        st.session_state.clear()
+        time.sleep(.2)
+        st.rerun()
 
 def counts(rows):
     ops=OPS if admin else OPS[:2]
@@ -88,17 +116,70 @@ def download(rid):
     st.download_button('Descargar PDF',request_pdf(h,rows),file_name=f'DDV_EDF_{rid:06d}.pdf',mime='application/pdf',type='primary',use_container_width=True,key=f'pdf_{rid}')
 
 def drive_file(file_id):
-    from google.oauth2.service_account import Credentials
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaIoBaseDownload
-    info=dict(st.secrets['gcp_service_account'])
-    creds=Credentials.from_service_account_info(info,scopes=['https://www.googleapis.com/auth/drive.readonly'])
-    service=build('drive','v3',credentials=creds,cache_discovery=False)
-    request=service.files().get_media(fileId=file_id,supportsAllDrives=True)
-    f=BytesIO(); downloader=MediaIoBaseDownload(f,request)
-    done=False
-    while not done: _,done=downloader.next_chunk()
-    f.seek(0); return f
+    if not file_id:
+        raise ValueError('Falta configurar el ID del archivo de Drive.')
+    try:
+        info=dict(st.secrets.get('gcp_service_account',{}))
+    except Exception:
+        info={}
+    if info:
+        try:
+            from google.oauth2.service_account import Credentials
+            from googleapiclient.discovery import build
+            from googleapiclient.http import MediaIoBaseDownload
+            creds=Credentials.from_service_account_info(info,scopes=['https://www.googleapis.com/auth/drive.readonly'])
+            service=build('drive','v3',credentials=creds,cache_discovery=False)
+            request=service.files().get_media(fileId=file_id,supportsAllDrives=True)
+            output=BytesIO(); downloader=MediaIoBaseDownload(output,request)
+            done=False
+            while not done: _,done=downloader.next_chunk()
+            if output.getvalue().startswith(b'PK'):
+                output.seek(0)
+                return output
+        except Exception:
+            pass
+    response=requests.get('https://drive.google.com/uc',params={'export':'download','id':file_id},timeout=90)
+    response.raise_for_status()
+    if not response.content.startswith(b'PK'):
+        raise ValueError('Drive no entregó un Excel. Compartí el archivo para lectura o configurá gcp_service_account.')
+    return BytesIO(response.content)
+
+
+@st.cache_data(ttl=900,show_spinner=False)
+def cached_drive_bytes(file_id):
+    return drive_file(file_id).getvalue()
+
+
+def update_from_drive(force=False):
+    if force:
+        cached_drive_bytes.clear()
+    client_id=setting('DRIVE_CLIENT_FILE_ID',CLIENT_FILE)
+    master_id=setting('DRIVE_FULL_ASSET_FILE_ID',ASSET_FILE)
+    trelew_id=setting('DRIVE_STOCK_TRELEW_FILE_ID',STOCK_TRELEW_FILE)
+    madryn_id=setting('DRIVE_STOCK_MADRYN_FILE_ID',STOCK_MADRYN_FILE)
+    client_bytes=cached_drive_bytes(client_id)
+    master_bytes=cached_drive_bytes(master_id)
+    master_hash=hashlib.sha256(client_bytes+master_bytes).hexdigest()
+    master_changed=master_hash!=db.source_hash(dsn,'masters')
+    if master_changed:
+        clients,assets,stats=parse_masters(BytesIO(client_bytes),BytesIO(master_bytes))
+        db.sync(dsn,None,clients,assets,stats,fingerprint=master_hash)
+    trelew_bytes=cached_drive_bytes(trelew_id)
+    madryn_bytes=cached_drive_bytes(madryn_id)
+    depot_hash=hashlib.sha256(trelew_bytes+madryn_bytes).hexdigest()
+    if master_changed or depot_hash!=db.source_hash(dsn,'depots'):
+        mapping,stats=parse_stock_depots(BytesIO(trelew_bytes),BytesIO(madryn_bytes))
+        db.sync_stock_depots(dsn,None,mapping,stats,fingerprint=depot_hash,force=master_changed)
+    return master_changed
+
+
+try:
+    update_from_drive()
+except Exception as exc:
+    if admin:
+        st.warning(f'Actualización automática pendiente: {exc}')
+    else:
+        st.warning('No se pudo actualizar desde Drive. Se muestran los datos guardados previamente.')
 
 try:
     rows=cart_rows()
@@ -141,11 +222,23 @@ try:
         else: value=st.text_input('Número de activo, serie o contenido QR',key=f'manual_{gen}',max_chars=150)
         if value:
             with db.connect(dsn) as c:
-                db.auth(c,user); a=db.lookup(c,value)
+                db.auth(c,user)
+                if mode=='Ingreso manual':
+                    matches=db.search_assets(c,value)
+                    if len(value.strip())<3:
+                        st.caption('Ingresá al menos 3 caracteres para buscar coincidencias parciales.')
+                    elif matches:
+                        st.caption(f'{len(matches)} equipos coinciden con la búsqueda.')
+                        selected=st.selectbox('Equipo encontrado',range(len(matches)),
+                            format_func=lambda i:f"{matches[i]['asset_id']} · Serie {matches[i]['serial']} · {matches[i]['description']}",
+                            key=f'match_{gen}_{value}')
+                    a=matches[selected] if matches else None
+                else:
+                    a=db.lookup(c,value)
                 if a:
                     label=db.client(c,a['client_code']); pending_ops=db.pending_operations(c,a['asset_id'])
                 else: label=''; pending_ops=[]
-            if not a: st.warning('Equipo no encontrado.')
+            if not a and len(value.strip())>=3: st.warning('Equipo no encontrado.')
             else:
                 with st.container(border=True):
                     if a['conflict']: st.warning('Inconsistencia en el maestro. Consultar al administrador.')
@@ -229,6 +322,14 @@ try:
                             st.success('Contraseña actualizada.')
     elif page=='Actualizar bases' and admin:
         st.subheader('Actualización de bases')
+        st.caption('Los maestros y depósitos de Drive se revisan automáticamente cada 15 minutos. Los cambios se sincronizan sin borrar el historial de solicitudes.')
+        if st.button('Revisar Drive ahora',use_container_width=True):
+            try:
+                with st.spinner('Comparando archivos de Drive con la base vigente…'):
+                    changed=update_from_drive(force=True)
+                st.success('Maestro actualizado.' if changed else 'Maestro sin cambios. Depósitos verificados.')
+            except Exception as exc:
+                st.error(f'No se pudo actualizar desde Drive: {exc}')
         update_kind=st.radio('Qué querés actualizar',['Depósitos: stock por localidad','Maestro general ERP'],key='update_kind')
         if update_kind=='Depósitos: stock por localidad':
             st.caption('Depósito 8: Trelew · Depósito 14: Puerto Madryn. Solo se modifica la asignación de localidad; no se reemplaza el maestro ERP.')
@@ -271,7 +372,9 @@ try:
                     with st.spinner('Leyendo y validando los maestros…'):
                         if source=='Google Drive': cf=drive_file(setting('DRIVE_CLIENT_FILE_ID',CLIENT_FILE)); af=drive_file(master_id)
                         cr,ar,stats=parse_masters(cf,af); st.session_state.sync_preview=(cr,ar,stats)
-                except Exception as e:
+                except ValueError as e:
+                    st.session_state.pop('sync_preview',None); st.error(str(e))
+                except Exception:
                     st.session_state.pop('sync_preview',None); st.error('No se pudieron leer los maestros. Revisá permisos de Drive, los IDs y las columnas de los Excel.')
                     if isinstance(e,ValueError): st.caption(str(e))
             if 'sync_preview' in st.session_state:

@@ -25,3 +25,6 @@ END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_asset_operation ON edf.request_items(asset_id, operation) WHERE pending;
 DROP INDEX IF EXISTS edf.one_pending_asset;
 CREATE TABLE IF NOT EXISTS audit (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, user_id bigint REFERENCES users(id), event text NOT NULL, payload jsonb NOT NULL DEFAULT '{}'::jsonb, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS sync_sources (name text PRIMARY KEY, fingerprint text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS persistent_sessions (token_hash text PRIMARY KEY, user_id bigint NOT NULL REFERENCES users(id), user_version integer NOT NULL, expires_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS persistent_sessions_user_idx ON persistent_sessions(user_id);
