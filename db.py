@@ -126,8 +126,12 @@ def informed_client(c, op, entered, manual_fantasy=''):
 
 def snapshot(c,a,op,entered,reason,manual_fantasy=''):
     if err:=validate_asset(a): raise ValueError(err)
-    s={**{k:a[k] for k in ('asset_id','sku','serial','description','state','client_code')},'current_label':client(c,a['client_code']),'entered_label':informed_client(c,op,entered,manual_fantasy), 'operation':op,'reason':reason if op=='Baja' else ''}
-    if manual_fantasy and op in ('Comodato','Contracomodato'):
+    if op=='Comodato' and not a['client_code']:
+        raise ValueError('El activo no tiene cliente asignado en el maestro ERP.')
+    assigned=client(c,a['client_code'])
+    entered_label=assigned if op=='Comodato' else informed_client(c,op,entered,manual_fantasy)
+    s={**{k:a[k] for k in ('asset_id','sku','serial','description','state','client_code')},'current_label':assigned,'entered_label':entered_label, 'operation':op,'reason':reason if op=='Baja' else ''}
+    if manual_fantasy and op=='Contracomodato':
         s['manual_fantasy']=manual_fantasy.strip()
     return s
 
@@ -154,6 +158,9 @@ def add(dsn,user,asset,op,entered,reason,manual_fantasy=''):
     with connect(dsn) as c:
         u=auth(c,user,admin=op=='Baja',lock=True)
         a=c.execute('SELECT * FROM assets WHERE asset_id=%s FOR SHARE',(asset,)).fetchone()
+        if op=='Comodato' and a:
+            entered=a['client_code']
+            manual_fantasy=''
         if op=='Baja' and not reason.strip(): raise ValueError('Ingresá un motivo.')
         pending = pending_operations(c,asset)
         if err := movement_conflict(op,pending): raise ValueError('Solicitud pendiente: '+err)

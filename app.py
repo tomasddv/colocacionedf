@@ -108,7 +108,7 @@ def show_snapshot(s):
     st.markdown('**'+s['description'].replace('*','')+'**')
     st.write(f"SKU: {s['sku']} · Serie: {s['serial']} · Activo: {s['asset_id']}")
     st.caption(f"Estado ERP: {s['state']} · Cliente actual: {s.get('current_label') or 'Sin asignar'}")
-    if s.get('entered_label'): st.write('Cliente informado: '+s['entered_label'])
+    if s.get('entered_label') and s.get('operation')!='Comodato': st.write('Cliente informado: '+s['entered_label'])
     if s.get('reason'): st.write('Motivo: '+s['reason'])
 
 def download(rid):
@@ -190,7 +190,7 @@ try:
         if st.session_state.pop('added',False): st.success('Equipo agregado al carrito.')
         op=st.radio('Tipo de movimiento',OPS if admin else OPS[:2],horizontal=True)
         entered=''; reason=''; manual_fantasy=''; valid=True; entered_label=''
-        if op in ('Comodato','Contracomodato'):
+        if op=='Contracomodato':
             entered=code(st.text_input('Código de cliente',max_chars=30,key=f'client_code_{op}',placeholder='Ej.: 5549'))
             valid=False
             if entered:
@@ -237,14 +237,22 @@ try:
                     a=db.lookup(c,value)
                 if a:
                     label=db.client(c,a['client_code']); pending_ops=db.pending_operations(c,a['asset_id'])
+                    if op=='Comodato':
+                        entered=a['client_code']
+                        valid=bool(entered)
+                        entered_label=label if valid else ''
                 else: label=''; pending_ops=[]
-            if not a and len(value.strip())>=3: st.warning('Equipo no encontrado.')
+            if not a:
+                if len(value.strip())>=3: st.warning('Equipo no encontrado.')
             else:
                 with st.container(border=True):
                     if a['conflict']: st.warning('Inconsistencia en el maestro. Consultar al administrador.')
                     elif a['state']=='DE BAJA': st.error('Equipo dado de baja.')
                     elif a['state']=='EN STOCK': st.success('Equipo en stock.')
                     elif a['state']=='INSTALADO': st.info('Equipo colocado.')
+                    if op=='Comodato':
+                        if valid: st.success('Cliente en comodato: '+entered_label)
+                        else: st.warning('El equipo no tiene un cliente asignado en el maestro ERP. No se puede registrar el comodato automáticamente.')
                     show_snapshot({**a,'current_label':label,'entered_label':entered_label})
                     cart_ops=[r['operation'] for r in rows if r['asset_id']==a['asset_id']]
                     pending_error=db.movement_conflict(op,pending_ops)
