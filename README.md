@@ -17,7 +17,7 @@ La app revisa los archivos de Drive cada 15 minutos mientras está en uso y sinc
 ## Reglas
 - QR permanente `EDF:<Numero de Activo>`; se consulta el maestro actual. La serie es alternativa manual si es única.
 - Supervisor: comodato/contracomodato, carrito personal e historial propio. Admin: agrega baja, usuarios, maestros, QR, historial general y cierre de solicitudes.
-- Contracomodato exige código de cliente y recupera nombre de fantasía. Cliente actual e informado se almacenan separados. No se presume la dirección del movimiento ni se obliga a un estado particular para comodato/contracomodato hasta confirmar la regla del ERP.
+- Comodato permite buscar o informar el cliente al que se asignará el equipo. Contracomodato toma automáticamente el cliente que figura asignado al activo en el maestro ERP; si el activo no tiene código de cliente, no se agrega al carrito. El servidor vuelve a validar esta información al confirmar.
 - De baja, inconsistentes, no vigentes, duplicados en carrito o pendientes: no se agregan. Se revalidan al confirmar. Una baja exige motivo.
 - La solicitud no modifica el estado ERP. Admin puede marcarla procesada/cancelada una vez revisada; esto libera el activo de su solicitud pendiente. La base ERP se actualiza por sincronización.
 - PDF con numeración, usuario, fecha, secciones separadas, datos del equipo, cliente actual/informado y motivo. Se vuelve a generar desde la instantánea histórica.

@@ -29,19 +29,27 @@ class FakeConnection:
 
 
 class DatabaseTests(unittest.TestCase):
-    def test_comodato_uses_assigned_client_not_manual_input(self):
+    def test_contracomodato_uses_assigned_client_not_manual_input(self):
         asset = {'available': True, 'conflict': False, 'asset_id': 'A1', 'sku': 'S1',
                  'serial': '123456', 'description': 'HELADERA', 'state': 'INSTALADO',
                  'client_code': '857'}
         conn = FakeConnection([{'code': '857', 'fantasy': 'COMERCIO', 'conflict': False}])
-        snapshot = db.snapshot(conn, asset, 'Comodato', '999', '', 'OTRO CLIENTE')
+        snapshot = db.snapshot(conn, asset, 'Contracomodato', '999', '', 'OTRO CLIENTE')
         self.assertEqual(snapshot['entered_label'], '857 — COMERCIO')
         self.assertEqual(snapshot['current_label'], '857 — COMERCIO')
         self.assertNotIn('manual_fantasy', snapshot)
-        self.assertEqual(db.snapshot(FakeConnection(), {**asset, 'client_code': '10'}, 'Comodato', '', '')['entered_label'],
+        self.assertEqual(db.snapshot(FakeConnection(), {**asset, 'client_code': '10'}, 'Contracomodato', '', '')['entered_label'],
                          '10 — Sin nombre validado')
         with self.assertRaisesRegex(ValueError, 'no tiene cliente asignado'):
-            db.snapshot(FakeConnection(), {**asset, 'client_code': ''}, 'Comodato', '', '')
+            db.snapshot(FakeConnection(), {**asset, 'client_code': ''}, 'Contracomodato', '', '')
+
+    def test_comodato_keeps_selected_client(self):
+        asset = {'available': True, 'conflict': False, 'asset_id': 'A1', 'sku': 'S1',
+                 'serial': '123456', 'description': 'HELADERA', 'state': 'EN STOCK',
+                 'client_code': ''}
+        conn = FakeConnection([{'code': '999', 'fantasy': 'NUEVO COMERCIO', 'conflict': False}])
+        snapshot = db.snapshot(conn, asset, 'Comodato', '999', '')
+        self.assertEqual(snapshot['entered_label'], '999 — NUEVO COMERCIO')
 
     def test_partial_serial_search_uses_literal_substring(self):
         conn = FakeConnection([{'asset_id': 'A1'}, {'asset_id': 'A2'}])
